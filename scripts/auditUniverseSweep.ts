@@ -18,7 +18,7 @@ import {
 import { EquityPoint } from '../src/quant/types';
 
 type Mode = 'audit' | 'sweep' | 'merge';
-type PackKey = 'sq_base' | 'sq_slow_etf' | 'sq_safe1' | 'sq_sm_sl08';
+type PackKey = 'slow_mild' | 'slow_mid' | 'slow_strong' | 'sticky_bg';
 
 interface BucketStat {
   trades: number;
@@ -93,7 +93,7 @@ interface RunMetrics {
 
 interface CandidateResult {
   id: string;
-  pack: PackKey;
+  pack: PackKey | 'blend';
   group: 'sleeve' | 'ensemble' | 'single_acct';
   description: string;
   combined: RunMetrics | null;
@@ -1056,38 +1056,76 @@ async function runSweepMode() {
   if (!sds) throw new Error('Missing stock dataset');
   const extraSds = sliceStockDataset(sds, BASE_SPLIT_COUNT, sds.stocks.length);
 
-  console.log(`[Shard ${shard}/${shards}] Round 15 turnover X-ray & asymmetric friction sweep (useMinuteExec=${useMinuteExec})`);
+  console.log(`[Shard ${shard}/${shards}] Round 16 (final): slow_etf plateau + bond/gold holdBonus stickiness (useMinuteExec=${useMinuteExec})`);
 
   let out: { results: CandidateResult[]; sharedDates: string[] } = { results: [], sharedDates: [] };
 
+  const buildSaChecks = (p: PackKey, label: string, collectTopTickers = false): SingleAcctOpts[] => [
+    {
+      id: `SA_${p}_b03_m35k`,
+      pack: p,
+      description: `${label} | stk=3%, etf=3%, min=¥3.5k`,
+      principalRmb: 100_000,
+      stkDriftBand: 0.03,
+      etfDriftBand: 0.03,
+      stkMinTradeRmb: 3500,
+      collectTopTickers,
+    },
+    {
+      id: `SA_${p}_b03_m35k_slip5`,
+      pack: p,
+      description: `${label} | +5bps压力测试`,
+      principalRmb: 100_000,
+      stkDriftBand: 0.03,
+      etfDriftBand: 0.03,
+      stkMinTradeRmb: 3500,
+      slippageBps: 5,
+    },
+    {
+      id: `SA_${p}_b03_m35k_1m`,
+      pack: p,
+      description: `${label} | ¥100万对照`,
+      principalRmb: 1_000_000,
+      stkDriftBand: 0.03,
+      etfDriftBand: 0.03,
+      stkMinTradeRmb: 3500,
+    },
+    {
+      id: `SA_${p}_b02`,
+      pack: p,
+      description: `${label} | stk=2%, etf=2%, min=0`,
+      principalRmb: 100_000,
+      stkDriftBand: 0.02,
+      etfDriftBand: 0.02,
+      stkMinTradeRmb: 0,
+    },
+  ];
+
   if (shard === 0) {
-    const p: PackKey = 'sq_base';
+    const p: PackKey = 'slow_mild';
     out = runPack(
       p,
-      'SQ_BASE (LIVE v10.3)',
+      'SLOW_MILD (etf25/h18/minH9-10/db5/stk4)',
       ds,
       sds,
       extraSds,
       useMinuteExec,
-      { strictLotExecMode: 0 },
-      [
-        { id: 'SA_sq_b02', pack: p, description: '对照 | stk=2%, etf=2%, min=0', principalRmb: 100_000, stkDriftBand: 0.02, etfDriftBand: 0.02, stkMinTradeRmb: 0 },
-        { id: 'SA_sq_b03_m35k', pack: p, description: '现行新live | stk=3%, etf=3%, min=¥3.5k', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, collectTopTickers: true },
-        { id: 'SA_sq_stk5_etf2', pack: p, description: '非对称 | stk=5%, etf=2%, min=¥5k', principalRmb: 100_000, stkDriftBand: 0.05, etfDriftBand: 0.02, stkMinTradeRmb: 5000 },
-        { id: 'SA_sq_stk6_etf3', pack: p, description: '非对称 | stk=6%, etf=3%, min=¥5k', principalRmb: 100_000, stkDriftBand: 0.06, etfDriftBand: 0.03, stkMinTradeRmb: 5000 },
-        { id: 'SA_sq_stk8_etf3', pack: p, description: '非对称 | stk=8%, etf=3%, min=¥8k', principalRmb: 100_000, stkDriftBand: 0.08, etfDriftBand: 0.03, stkMinTradeRmb: 8000 },
-        { id: 'SA_sq_stk_noresize', pack: p, description: '冻结股票微调 | 仅全进全出 + etf=3%', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 0, freezeStkResize: true, collectTopTickers: true },
-        { id: 'SA_sq_stk_noresize_park', pack: p, description: '冻结股票微调 + 扫国债ETF', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 0, freezeStkResize: true, parkMode: 'bond' },
-        { id: 'SA_sq_stk_noresize_1m', pack: p, description: '冻结股票微调 ¥100万对照', principalRmb: 1_000_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 0, freezeStkResize: true },
-        { id: 'SA_sq_b03_m35k_slip5', pack: p, description: '现行新live +5bps压力测试', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, slippageBps: 5 },
-        { id: 'SA_sq_stk_noresize_slip5', pack: p, description: '冻结股票微调 +5bps压力测试', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 0, freezeStkResize: true, slippageBps: 5 },
-      ]
+      {
+        strictLotExecMode: 0,
+        etfRebalThresh: 0.25,
+        hedgeRebalThresh: 0.18,
+        etfMinHoldT0: 9,
+        etfMinHoldT1: 10,
+        rebalDeadband: 0.05,
+        rebalDeadbandStk: 0.04,
+      },
+      buildSaChecks(p, '慢ETF轻档')
     );
   } else if (shard === 1) {
-    const p: PackKey = 'sq_slow_etf';
+    const p: PackKey = 'slow_mid';
     out = runPack(
       p,
-      'SQ_SLOW_ETF (etf30/h22/minH10-12/db6)',
+      'SLOW_MID (etf30/h22/minH10-12/db6/stk5)',
       ds,
       sds,
       extraSds,
@@ -1101,52 +1139,44 @@ async function runSweepMode() {
         rebalDeadband: 0.06,
         rebalDeadbandStk: 0.05,
       },
-      [
-        { id: 'SA_slowetf_b03_m35k', pack: p, description: '慢ETF | stk=3%, etf=3%, min=¥3.5k', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, collectTopTickers: true },
-        { id: 'SA_slowetf_stk_noresize', pack: p, description: '慢ETF + 冻结股票微调', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 0, freezeStkResize: true },
-        { id: 'SA_slowetf_stk_noresize_park', pack: p, description: '慢ETF + 冻结股票微调 + 扫国债', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 0, freezeStkResize: true, parkMode: 'bond' },
-        { id: 'SA_slowetf_stk_noresize_slip5', pack: p, description: '慢ETF + 冻结股票微调 +5bps', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 0, freezeStkResize: true, slippageBps: 5 },
-      ]
+      buildSaChecks(p, '慢ETF中档(R15原位)', true)
     );
   } else if (shard === 2) {
-    const p: PackKey = 'sq_safe1';
+    const p: PackKey = 'slow_strong';
     out = runPack(
       p,
-      'SQ_SAFE1 (safeParkTopK=1, hedge25, db6)',
+      'SLOW_STRONG (etf36/h26/minH12-14/db7/stk6)',
       ds,
       sds,
       extraSds,
       useMinuteExec,
       {
         strictLotExecMode: 0,
-        safeParkTopK: 1,
-        hedgeRebalThresh: 0.25,
-        rebalDeadband: 0.06,
+        etfRebalThresh: 0.36,
+        hedgeRebalThresh: 0.26,
+        etfMinHoldT0: 12,
+        etfMinHoldT1: 14,
+        rebalDeadband: 0.07,
+        rebalDeadbandStk: 0.06,
       },
-      [
-        { id: 'SA_safe1_b03_m35k', pack: p, description: '单防御ETF | stk=3%, etf=3%, min=¥3.5k', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500 },
-        { id: 'SA_safe1_stk_noresize', pack: p, description: '单防御ETF + 冻结股票微调', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 0, freezeStkResize: true },
-        { id: 'SA_safe1_stk_noresize_slip5', pack: p, description: '单防御ETF + 冻结股票微调 +5bps', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 0, freezeStkResize: true, slippageBps: 5 },
-      ]
+      buildSaChecks(p, '慢ETF强档')
     );
   } else if (shard === 3) {
-    const p: PackKey = 'sq_sm_sl08';
+    const p: PackKey = 'sticky_bg';
     out = runPack(
       p,
-      'SQ_SM_SL08 (satSmSl=8% causal T-1 SL)',
+      'STICKY_BG (bondBonus3.2/goldBonus2.8/h22)',
       ds,
       sds,
       extraSds,
       useMinuteExec,
       {
         strictLotExecMode: 0,
-        satSmSl: 0.08,
+        bondHoldBonus: 3.2,
+        goldHoldBonus: 2.8,
+        hedgeRebalThresh: 0.22,
       },
-      [
-        { id: 'SA_sl08_b03_m35k', pack: p, description: '个股8%收盘止损 | stk=3%, etf=3%, min=¥3.5k', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500 },
-        { id: 'SA_sl08_stk_noresize', pack: p, description: '个股8%收盘止损 + 冻结股票微调', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 0, freezeStkResize: true },
-        { id: 'SA_sl08_stk_noresize_slip5', pack: p, description: '个股8%收盘止损 + 冻结股票微调 +5bps', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 0, freezeStkResize: true, slippageBps: 5 },
-      ]
+      buildSaChecks(p, '债金粘性加分', true)
     );
   }
 
@@ -1231,18 +1261,17 @@ async function runMergeMode() {
 
   const ult8Ids = V10_ULT8_SLEEVES.map((s) => s.id);
   const packs: Array<{ pack: PackKey; desc: string }> = [
-    { pack: 'sq_base', desc: '新live (sq 单次整手)' },
-    { pack: 'sq_slow_etf', desc: '慢ETF (etf30/hedge22/minH10-12/db6)' },
-    { pack: 'sq_safe1', desc: '单防御ETF (safeParkTopK=1, hedge25, db6)' },
-    { pack: 'sq_sm_sl08', desc: '个股8%收盘止损 (satSmSl=0.08)' },
+    { pack: 'slow_mild', desc: '慢ETF轻档 (etf25/h18/minH9-10/db5/stk4)' },
+    { pack: 'slow_mid', desc: '慢ETF中档 (etf30/h22/minH10-12/db6/stk5, R15原位)' },
+    { pack: 'slow_strong', desc: '慢ETF强档 (etf36/h26/minH12-14/db7/stk6)' },
+    { pack: 'sticky_bg', desc: '债金粘性加分 (bond3.2/gold2.8/h22)' },
   ];
 
   const ensResults: CandidateResult[] = [];
-  for (const p of packs) {
-    const memberIds = ult8Ids.map((id) => `${p.pack}_${id}`);
+  const buildBlend = (id: string, pack: PackKey | 'blend', desc: string, memberIds: string[]) => {
     const cList = memberIds.map((m) => navStoreC.get(m));
     const eList = memberIds.map((m) => navStoreE.get(m));
-    if (cList.some((x) => !x) || eList.some((x) => !x)) continue;
+    if (cList.some((x) => !x) || eList.some((x) => !x)) return;
     const cNav = computeCausalInvVolSleeveWeights(cList as number[][], sharedDates, 120).combinedNav;
     const eNav = computeCausalInvVolSleeveWeights(eList as number[][], sharedDates, 120).combinedNav;
     const memberRows = memberIds.map((m) => byId.get(m)).filter((x): x is CandidateResult => Boolean(x));
@@ -1253,16 +1282,33 @@ async function runMergeMode() {
     const eM = evalNavMetrics(sharedDates, eNav, tradingDaysPerYear);
     eM.avgAnnualTurnover = avgToE;
     const built: CandidateResult = {
-      id: `ENS_${p.pack}_iv120`,
-      pack: p.pack,
+      id,
+      pack,
       group: 'ensemble',
-      description: p.desc,
+      description: desc,
       combined: cM,
       extra800: eM,
     };
     ensResults.push(built);
     byId.set(built.id, built);
+  };
+
+  for (const p of packs) {
+    const memberIds = ult8Ids.map((id) => `${p.pack}_${id}`);
+    buildBlend(`ENS_${p.pack}_iv120`, p.pack, p.desc, memberIds);
   }
+  buildBlend(
+    'ENS_plateau_all4',
+    'blend',
+    '32核跨档高原集成 (slow_mild+mid+strong+sticky_bg)',
+    packs.flatMap((p) => ult8Ids.map((id) => `${p.pack}_${id}`))
+  );
+  buildBlend(
+    'ENS_mid_plus_sticky',
+    'blend',
+    '16核混合集成 (slow_mid+sticky_bg)',
+    (['slow_mid', 'sticky_bg'] as PackKey[]).flatMap((pk) => ult8Ids.map((id) => `${pk}_${id}`))
+  );
 
   const cleanSingleResults: CandidateResult[] = singleResults.map(({ combinedNav: _c, extra800Nav: _e, ...rest }) => rest);
   const saResults = cleanSingleResults.filter((r) => r.group === 'single_acct');
@@ -1290,10 +1336,10 @@ async function runMergeMode() {
   });
   fs.writeFileSync(path.join(OUT_DIR, 'sweep_results.csv'), [csvHeader, ...csvRows].join('\n'), 'utf8');
 
-  const baseLive = byId.get('SA_sq_b03_m35k');
-  const noResize = byId.get('SA_sq_stk_noresize');
+  const slowMid = byId.get('SA_slow_mid_b03_m35k');
+  const stickyBg = byId.get('SA_sticky_bg_b03_m35k');
 
-  const xrayRows = [baseLive, noResize]
+  const xrayRows = [slowMid, stickyBg]
     .filter((x): x is CandidateResult => Boolean(x?.combinedExec))
     .flatMap((r) => {
       const b = r.combinedExec!.buckets;
@@ -1325,11 +1371,14 @@ async function runMergeMode() {
     });
 
   const mdLines = [
-    `# AV10 第 15 轮：32× 换手 X 光拆解 + 非对称摩擦手术 + 慢 ETF/单防御/8% 止损终审`,
+    `# AV10 第 16 轮（收官终审）：slow_etf 三档高原 + 债/金ETF粘性加分`,
     `- 生成时间: \`${new Date().toISOString()}\``,
     `- 执行模式: \`${useMinuteExec ? '含真实分钟级分片 (TWAP)' : '纯日线开盘撮合 (快速)'}\``,
+    `- R15 现行 live \`v10.3\` 基准对照:`,
+    `  - \`ENS_sq_base_iv120\`: 1262 \`40.93%/-14.14%/Sh2.08/Cal2.90/Y26:19.79%/TO3273%\` | E800 \`37.24%/-17.10%/Sh1.90/Cal2.18/Y26:11.72%\``,
+    `  - \`SA_sq_b03_m35k\`: 1262 \`44.64%/-16.89%/Sh2.18/Cal2.64/Y26:26.55%/TO3302%/Fee2.09%/MinH2194\` | E800 \`41.58%/-14.59%/Sh2.05/Cal2.85/Y26:17.03%\``,
     '',
-    `## 1. 四组理论组合 \`iv120\` 对比`,
+    `## 1. 四档理论组合 \`iv120\` 与跨档混合对比`,
     '| 集成ID | 分组 | 1262年化 | 1262回撤 | Sh | Cal | 26年 | 成员均换手 | **E800年化** | **E800回撤** | **Sh** | **Cal** | **26年** |',
     '| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
     ...ensResults.map((r) => {
@@ -1337,9 +1386,9 @@ async function runMergeMode() {
       return `| \`${r.id}\` | ${r.pack} | ${pct(c.cagr)} | -${pct(c.maxDrawdown)} | ${num(c.sharpe)} | ${num(c.calmar)} | ${pct(c.y2026)} | ${pct(c.avgAnnualTurnover)} | ${pct(e.cagr)} | -${pct(e.maxDrawdown)} | ${num(e.sharpe)} | ${num(e.calmar)} | ${pct(e.y2026)} |`;
     }),
     '',
-    `## 2. 32× 换手四桶 X 光拆解与 Top 12 成交标的 (1262)`,
+    `## 2. \`SA_slow_mid_b03_m35k\` 与 \`SA_sticky_bg_b03_m35k\` 换手四桶与 Top 12 成交标的 (1262)`,
     ...xrayRows,
-    `## 3. 单账户 ¥10万 全部配置对比（含 +5bps 滑点压力测试）`,
+    `## 3. 单账户 ¥10万 / ¥100万 全部配置对比（含 +5bps 滑点压力测试）`,
     '| 配置ID | 1262 (年化/DD) | Sh | Cal | 26年 | **E800 (年化/DD)** | **Sh** | **Cal** | **26年** | 单边换手 | 年费拖 | ¥5低消 | 股微调换手 | ETF微调换手 |',
     '| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
     ...saResults.map((r) => {
@@ -1365,8 +1414,8 @@ async function runMergeMode() {
       )
       .join('\n');
     await sendDingTalkSummary(
-      'V10 第 15 轮报告已生成',
-      `### V10 第 15 轮换手 X 光与非对称摩擦手术完成\n\n**双池最低 Calmar Top 5:**\n${top5}`
+      'V10 第 16 轮报告已生成',
+      `### V10 第 16 轮（收官终审）：slow_etf 高原与债/金粘性加分\n\n**双池最低 Calmar Top 5:**\n${top5}`
     );
   }
 }
