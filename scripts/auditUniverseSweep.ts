@@ -18,13 +18,29 @@ import {
 import { EquityPoint } from '../src/quant/types';
 
 type Mode = 'audit' | 'sweep' | 'merge';
+type PackKey = 'sq_base' | 'sq_slow_etf' | 'sq_safe1' | 'sq_sm_sl08';
 
-type PackKey = 'live' | 'sq' | 'lowto' | 'medto';
+interface BucketStat {
+  trades: number;
+  annTurnover: number;
+  feeDragPct: number;
+  feesRmb: number;
+  minFeeHits: number;
+}
+
+interface TickerStat {
+  id: string;
+  label: string;
+  assetType: 'stock' | 'etf';
+  trades: number;
+  tradedAmtRmb: number;
+  feesRmb: number;
+  toSharePct: number;
+}
 
 interface ExecDiag {
   principalRmb: number;
   maxHoldings: number;
-  signalTiming: 'zero_lag' | 'lag1';
   avgHoldings: number;
   avgCashPct: number;
   avgParkPct: number;
@@ -34,10 +50,19 @@ interface ExecDiag {
   feeDragPct: number;
   minFeeHits: number;
   slippageBps: number;
-  parkMode: 'none' | 'bond' | 'mmf';
-  driftBand: number;
-  minTradeRmb: number;
+  parkMode: 'none' | 'bond';
+  stkDriftBand: number;
+  etfDriftBand: number;
+  stkMinTradeRmb: number;
+  freezeStkResize: boolean;
   parkEtfUsed?: string;
+  buckets: {
+    stkFull: BucketStat;
+    stkResize: BucketStat;
+    etfFull: BucketStat;
+    etfResize: BucketStat;
+  };
+  topTickers?: TickerStat[];
 }
 
 interface SegmentStats {
@@ -112,15 +137,16 @@ interface SingleAccountOptions {
   pack: PackKey;
   description: string;
   principalRmb: number;
-  maxHoldings: number;
-  signalTiming: 'zero_lag' | 'lag1';
-  minWeight?: number;
-  lotSize?: number;
-  driftBand: number;
-  minTradeRmb: number;
-  parkMode: 'none' | 'bond' | 'mmf';
+  maxHoldings?: number;
+  stkDriftBand: number;
+  etfDriftBand: number;
+  stkMinTradeRmb: number;
+  etfMinTradeRmb?: number;
+  freezeStkResize?: boolean;
+  parkMode?: 'none' | 'bond';
   slippageBps?: number;
   volWin?: number;
+  collectTopTickers?: boolean;
 }
 
 const OUT_DIR = path.resolve(process.cwd(), 'audit-results');
@@ -147,9 +173,7 @@ function sliceStockDataset(sds: RealStockDataset, start: number, end: number): R
 }
 
 function calcSegmentStats(series: EquityPoint[], tradingDaysPerYear: number): SegmentStats {
-  if (series.length < 2) {
-    return { cagr: 0, maxDd: 0, days: series.length };
-  }
+  if (series.length < 2) return { cagr: 0, maxDd: 0, days: series.length };
   const e0 = series[0].strategyNav;
   const e1 = series[series.length - 1].strategyNav;
   const yrs = (series.length - 1) / tradingDaysPerYear;
@@ -396,27 +420,26 @@ function evalNavMetrics(dates: string[], nav: number[], annFactor: number): RunM
   };
 }
 
-/**
- * Strictly causal single-account real-lot simulator.
- * - signalTiming='zero_lag': uses each sleeve's exact dailyTargetsByDate[dates[i]] (decided at bar i-1 close for bar i open)
- *   merged with causal inv-vol weights from bars <= i-1. ZERO lookahead, ZERO extra 1-day lag!
- * - signalTiming='lag1': Round 13 comparison mode using series[i-1].activeWeights (decided at bar i-2 close -> bar i open).
- */
+function emptyBucket(): { trades: number; toSum: number; feeDragSum: number; feesRmb: number; minFeeHits: number } {
+  return { trades: 0, toSum: 0, feeDragSum: 0, feesRmb: 0, minFeeHits: 0 };
+}
+
 function simulateSingleAccountMerged(
   ds: RealMarketDataset,
   sds: RealStockDataset,
   dates: string[],
   sleeveOutputs: RunOneOutput[],
   opts: SingleAccountOptions
-): { metrics: RunMetrics; nav: number[]; exec: ExecDiag } {
+): { metrics: RunMetrics; exec: ExecDiag } {
   const t0 = Date.now();
   const n = dates.length;
   const k = sleeveOutputs.length;
-  const maxHoldings = opts.maxHoldings;
-  const minWeight = opts.minWeight ?? 0.005;
-  const lotSize = opts.lotSize ?? 100;
+  const maxHoldings = opts.maxHoldings ?? 10;
+  const minWeight = 0.005;
+  const lotSize = 100;
   const slip = Math.max(0, opts.slippageBps ?? 0) / 10000;
   const volWin = opts.volWin ?? 120;
+  const parkMode = opts.parkMode ?? 'none';
 
   const navSeriesList = sleeveOutputs.map((o) =>
     Array.from({ length: n }, (_, i) => o.series[Math.min(i, o.series.length - 1)].strategyNav)
@@ -427,25 +450,29 @@ function simulateSingleAccountMerged(
   for (let t = 0; t < ds.dates.length; t++) dateToIdx.set(ds.dates[t], t);
 
   const etfIdxById = new Map<string, number>();
-  for (const e of ds.etfs) etfIdxById.set(e.id, e.idx);
+  const etfLabelById = new Map<string, string>();
+  for (const e of ds.etfs) {
+    etfIdxById.set(e.id, e.idx);
+    etfLabelById.set(e.id, `${e.code} ${e.name}`);
+  }
   const stkIdxById = new Map<string, number>();
-  for (const s of sds.stocks) stkIdxById.set(s.id, s.idx);
+  const stkLabelById = new Map<string, string>();
+  for (const s of sds.stocks) {
+    stkIdxById.set(s.id, s.idx);
+    stkLabelById.set(s.id, `${s.code} ${s.name}`);
+  }
 
   const getLastClose = (id: string, barIdx: number): number => {
     const ei = etfIdxById.get(id);
     if (ei !== undefined) {
       const mat = ds.adjCloseMat[ei];
-      for (let t = barIdx; t >= 0; t--) {
-        if (mat[t] > 0) return mat[t];
-      }
+      for (let t = barIdx; t >= 0; t--) if (mat[t] > 0) return mat[t];
       return 0;
     }
     const si = stkIdxById.get(id);
     if (si !== undefined) {
       const mat = sds.adjCloseMat[si];
-      for (let t = barIdx; t >= 0; t--) {
-        if (mat[t] > 0) return mat[t];
-      }
+      for (let t = barIdx; t >= 0; t--) if (mat[t] > 0) return mat[t];
       return 0;
     }
     return 0;
@@ -483,13 +510,9 @@ function simulateSingleAccountMerged(
 
   const isTradable = (id: string, barIdx: number): boolean => {
     const ei = etfIdxById.get(id);
-    if (ei !== undefined) {
-      return ds.amtWanMat[ei][barIdx] > 0 && ds.openMat[ei][barIdx] > 0;
-    }
+    if (ei !== undefined) return ds.amtWanMat[ei][barIdx] > 0 && ds.openMat[ei][barIdx] > 0;
     const si = stkIdxById.get(id);
-    if (si !== undefined) {
-      return sds.amtWanMat[si][barIdx] > 0 && sds.openMat[si][barIdx] > 0;
-    }
+    if (si !== undefined) return sds.amtWanMat[si][barIdx] > 0 && sds.openMat[si][barIdx] > 0;
     return false;
   };
 
@@ -501,23 +524,15 @@ function simulateSingleAccountMerged(
       const stamp = isSell ? amt * 0.0005 : 0;
       return { fee: comm + stamp, minFeeHit };
     }
-    const comm = Math.max(0.1, amt * 0.0001);
-    return { fee: comm, minFeeHit: false };
+    return { fee: Math.max(0.1, amt * 0.0001), minFeeHit: false };
   };
 
   const pickParkEtfId = (barIdx: number): string | null => {
-    if (opts.parkMode === 'none') return null;
-    const priority =
-      opts.parkMode === 'bond'
-        ? ['sh511010', 'sh511580', 'sh511880']
-        : ['sh511880', 'sh511580', 'sh511010'];
-    for (const id of priority) {
+    if (parkMode === 'none') return null;
+    for (const id of ['sh511010', 'sh511580', 'sh511880']) {
       const ei = etfIdxById.get(id);
       if (ei === undefined) continue;
-      const meta = ds.etfs[ei];
-      if (meta.firstBarIdx <= barIdx - 1 && isTradable(id, barIdx)) {
-        return id;
-      }
+      if (ds.etfs[ei].firstBarIdx <= barIdx - 1 && isTradable(id, barIdx)) return id;
     }
     return null;
   };
@@ -529,11 +544,42 @@ function simulateSingleAccountMerged(
   const nav = new Array<number>(n);
   nav[0] = 1;
 
-  let totalTrades = 0;
-  let totalFeesRmb = 0;
-  let minFeeHits = 0;
-  let oneWayTurnoverSum = 0;
-  let feeDragSum = 0;
+  const bStkFull = emptyBucket();
+  const bStkResize = emptyBucket();
+  const bEtfFull = emptyBucket();
+  const bEtfResize = emptyBucket();
+  const tickerMap = opts.collectTopTickers
+    ? new Map<string, { trades: number; tradedAmt: number; fees: number; toNorm: number }>()
+    : null;
+
+  const recordTrade = (
+    id: string,
+    isFull: boolean,
+    amt: number,
+    fee: number,
+    minFeeHit: boolean,
+    openEq: number
+  ) => {
+    const isStk = isStockId(id);
+    const b = isStk ? (isFull ? bStkFull : bStkResize) : isFull ? bEtfFull : bEtfResize;
+    b.trades++;
+    b.toSum += amt / (2 * openEq);
+    b.feeDragSum += fee / openEq;
+    b.feesRmb += fee;
+    if (minFeeHit) b.minFeeHits++;
+    if (tickerMap) {
+      let rec = tickerMap.get(id);
+      if (!rec) {
+        rec = { trades: 0, tradedAmt: 0, fees: 0, toNorm: 0 };
+        tickerMap.set(id, rec);
+      }
+      rec.trades++;
+      rec.tradedAmt += amt;
+      rec.fees += fee;
+      rec.toNorm += amt / (2 * openEq);
+    }
+  };
+
   let holdingsSum = 0;
   let cashPctSum = 0;
   let parkPctSum = 0;
@@ -549,12 +595,8 @@ function simulateSingleAccountMerged(
     }
 
     let openEq = cash;
-    for (const [id, qty] of Object.entries(heldShares)) {
-      openEq += qty * getOpenPx(id, barIdx);
-    }
-    for (const [pid, qty] of Object.entries(parkShares)) {
-      openEq += qty * getOpenPx(pid, barIdx);
-    }
+    for (const [id, qty] of Object.entries(heldShares)) openEq += qty * getOpenPx(id, barIdx);
+    for (const [pid, qty] of Object.entries(parkShares)) openEq += qty * getOpenPx(pid, barIdx);
     if (!(openEq > 0)) {
       nav[i] = nav[i - 1];
       continue;
@@ -565,10 +607,8 @@ function simulateSingleAccountMerged(
     for (let j = 0; j < k; j++) {
       const so = sleeveOutputs[j];
       const wm =
-        opts.signalTiming === 'zero_lag'
-          ? so.dailyTargetsByDate[barDate] ??
-            so.series[Math.min(i - 1, so.series.length - 1)].activeWeights
-          : so.series[Math.min(i - 1, so.series.length - 1)].activeWeights;
+        so.dailyTargetsByDate[barDate] ??
+        so.series[Math.min(i - 1, so.series.length - 1)].activeWeights;
       const sw = wVec[j];
       for (const id of Object.keys(wm)) {
         rawMerged[id] = (rawMerged[id] || 0) + wm[id] * sw;
@@ -585,34 +625,35 @@ function simulateSingleAccountMerged(
     });
 
     const allIds = Array.from(new Set([...Object.keys(heldShares), ...Object.keys(q.shares)]));
-    const pendingSells: Array<{ id: string; prevQty: number; targetQty: number; px: number; targetW: number }> = [];
+    const pendingSells: Array<{ id: string; prevQty: number; targetQty: number; px: number; targetW: number; isFullExit: boolean }> = [];
     const pendingBuys: Array<{ id: string; prevQty: number; targetQty: number; px: number; targetW: number; isFullEntry: boolean }> = [];
 
     for (const id of allIds) {
       const prevQty = heldShares[id] ?? 0;
       const targetQty = q.shares[id] ?? 0;
-      if (prevQty === targetQty) continue;
-      if (!isTradable(id, barIdx)) continue;
+      if (prevQty === targetQty || !isTradable(id, barIdx)) continue;
       const px = getOpenPx(id, barIdx);
       if (!(px > 0)) continue;
+      const isStk = isStockId(id);
       const prevW = (prevQty * px) / openEq;
       const targetW = q.weights[id] ?? 0;
       const isFullEntry = prevQty < lotSize && targetQty >= lotSize;
       const isFullExit = prevQty >= lotSize && targetQty < lotSize;
-      if (!isFullEntry && !isFullExit && Math.abs(targetW - prevW) < opts.driftBand) continue;
-      const tradeNotional = Math.abs(targetQty - prevQty) * px;
-      if (!isFullEntry && !isFullExit && opts.minTradeRmb > 0 && tradeNotional < opts.minTradeRmb) {
-        continue;
+
+      if (!isFullEntry && !isFullExit) {
+        if (isStk && opts.freezeStkResize) continue;
+        const db = isStk ? opts.stkDriftBand : opts.etfDriftBand;
+        if (Math.abs(targetW - prevW) < db) continue;
+        const minAmt = isStk ? opts.stkMinTradeRmb : opts.etfMinTradeRmb ?? 0;
+        if (minAmt > 0 && Math.abs(targetQty - prevQty) * px < minAmt) continue;
       }
+
       if (targetQty < prevQty) {
-        pendingSells.push({ id, prevQty, targetQty, px, targetW });
+        pendingSells.push({ id, prevQty, targetQty, px, targetW, isFullExit });
       } else {
         pendingBuys.push({ id, prevQty, targetQty, px, targetW, isFullEntry });
       }
     }
-
-    let dayTradedAmt = 0;
-    let dayFees = 0;
 
     // Pass 1: Sells first
     for (const s of pendingSells) {
@@ -626,14 +667,10 @@ function simulateSingleAccountMerged(
       const rem = s.prevQty - absQty;
       if (rem < lotSize) delete heldShares[s.id];
       else heldShares[s.id] = rem;
-      totalTrades++;
-      totalFeesRmb += fee;
-      dayFees += fee;
-      dayTradedAmt += amt;
-      if (minFeeHit) minFeeHits++;
+      recordTrade(s.id, s.isFullExit, amt, fee, minFeeHit, openEq);
     }
 
-    // Redeem parked bond/MMF ETF only for cash shortfall
+    // Redeem parked bond ETF only if needed for buys
     pendingBuys.sort((a, b) => b.targetW - a.targetW);
     const activeParkIds = Object.keys(parkShares);
     if (activeParkIds.length > 0 && pendingBuys.length > 0) {
@@ -653,9 +690,8 @@ function simulateSingleAccountMerged(
           if (!isTradable(pid, barIdx)) continue;
           const pQty = parkShares[pid] ?? 0;
           if (pQty < lotSize) continue;
-          const pOpen = getOpenPx(pid, barIdx);
-          if (!(pOpen > 0)) continue;
-          const pFill = pOpen * (1 - slip);
+          const pFill = getOpenPx(pid, barIdx) * (1 - slip);
+          if (!(pFill > 0)) continue;
           const needLots = Math.min(
             Math.floor(pQty / lotSize),
             Math.ceil(shortfall / (lotSize * pFill * 0.9999))
@@ -669,10 +705,7 @@ function simulateSingleAccountMerged(
           const rem = pQty - sellQty;
           if (rem < lotSize) delete parkShares[pid];
           else parkShares[pid] = rem;
-          totalTrades++;
-          totalFeesRmb += fee;
-          dayFees += fee;
-          dayTradedAmt += amt;
+          recordTrade(pid, rem < lotSize, amt, fee, false, openEq);
         }
       }
     }
@@ -699,15 +732,11 @@ function simulateSingleAccountMerged(
       cash = Math.max(0, cash - amt - fee);
       heldShares[b.id] = b.prevQty + absQty;
       if (b.isFullEntry) heldCount++;
-      totalTrades++;
-      totalFeesRmb += fee;
-      dayFees += fee;
-      dayTradedAmt += amt;
-      if (minFeeHit) minFeeHits++;
+      recordTrade(b.id, b.isFullEntry, amt, fee, minFeeHit, openEq);
     }
 
-    // Pass 3: Optional residual cash sweep into T+0 bond/MMF ETF
-    if (opts.parkMode !== 'none') {
+    // Pass 3: Optional residual cash sweep
+    if (parkMode === 'bond') {
       const targetPark = pickParkEtfId(barIdx);
       if (targetPark) {
         for (const pid of Object.keys(parkShares)) {
@@ -719,15 +748,11 @@ function simulateSingleAccountMerged(
           const { fee } = calcFee(pid, amt, true);
           cash += Math.max(0, amt - fee);
           delete parkShares[pid];
-          totalTrades++;
-          totalFeesRmb += fee;
-          dayFees += fee;
-          dayTradedAmt += amt;
+          recordTrade(pid, true, amt, fee, false, openEq);
         }
         const pFill = getOpenPx(targetPark, barIdx) * (1 + slip);
         if (pFill > 0) {
-          const pLotCost = pFill * lotSize;
-          let addLots = Math.floor(cash / pLotCost);
+          let addLots = Math.floor(cash / (pFill * lotSize));
           while (addLots >= 1) {
             const amt = addLots * lotSize * pFill;
             const { fee } = calcFee(targetPark, amt, false);
@@ -738,26 +763,19 @@ function simulateSingleAccountMerged(
             const qty = addLots * lotSize;
             const amt = qty * pFill;
             const { fee } = calcFee(targetPark, amt, false);
+            const wasEmpty = (parkShares[targetPark] ?? 0) < lotSize;
             cash = Math.max(0, cash - amt - fee);
             parkShares[targetPark] = (parkShares[targetPark] ?? 0) + qty;
             parkEtfSet.add(targetPark);
-            totalTrades++;
-            totalFeesRmb += fee;
-            dayFees += fee;
-            dayTradedAmt += amt;
+            recordTrade(targetPark, wasEmpty, amt, fee, false, openEq);
           }
         }
       }
     }
 
-    oneWayTurnoverSum += dayTradedAmt / (2 * openEq);
-    feeDragSum += dayFees / openEq;
-
     let closeEq = cash;
     let parkMv = 0;
-    for (const [id, qty] of Object.entries(heldShares)) {
-      closeEq += qty * getClosePx(id, barIdx);
-    }
+    for (const [id, qty] of Object.entries(heldShares)) closeEq += qty * getClosePx(id, barIdx);
     for (const [pid, qty] of Object.entries(parkShares)) {
       const mv = qty * getClosePx(pid, barIdx);
       parkMv += mv;
@@ -773,26 +791,58 @@ function simulateSingleAccountMerged(
   const metrics = evalNavMetrics(dates, nav, ds.tradingDaysPerYear);
   metrics.elapsedSec = Number(((Date.now() - t0) / 1000).toFixed(2));
   const annMult = evalDays > 0 ? ds.tradingDaysPerYear / evalDays : 0;
+  const finalizeBucket = (b: ReturnType<typeof emptyBucket>): BucketStat => ({
+    trades: b.trades,
+    annTurnover: b.toSum * annMult,
+    feeDragPct: b.feeDragSum * annMult,
+    feesRmb: Math.round(b.feesRmb),
+    minFeeHits: b.minFeeHits,
+  });
+
+  const stkFull = finalizeBucket(bStkFull);
+  const stkResize = finalizeBucket(bStkResize);
+  const etfFull = finalizeBucket(bEtfFull);
+  const etfResize = finalizeBucket(bEtfResize);
+  const totalToNorm = bStkFull.toSum + bStkResize.toSum + bEtfFull.toSum + bEtfResize.toSum;
+
+  let topTickers: TickerStat[] | undefined;
+  if (tickerMap) {
+    topTickers = [...tickerMap.entries()]
+      .sort((a, b) => b[1].toNorm - a[1].toNorm)
+      .slice(0, 12)
+      .map(([id, rec]) => ({
+        id,
+        label: stkLabelById.get(id) ?? etfLabelById.get(id) ?? id,
+        assetType: isStockId(id) ? 'stock' : 'etf',
+        trades: rec.trades,
+        tradedAmtRmb: Math.round(rec.tradedAmt),
+        feesRmb: Math.round(rec.fees),
+        toSharePct: totalToNorm > 0 ? rec.toNorm / totalToNorm : 0,
+      }));
+  }
+
   return {
     metrics,
-    nav: nav.map((v) => Number(v.toFixed(5))),
     exec: {
       principalRmb: principal,
       maxHoldings,
-      signalTiming: opts.signalTiming,
       avgHoldings: evalDays > 0 ? Number((holdingsSum / evalDays).toFixed(2)) : 0,
       avgCashPct: evalDays > 0 ? cashPctSum / evalDays : 0,
       avgParkPct: evalDays > 0 ? parkPctSum / evalDays : 0,
-      totalTrades,
-      annualTurnover: oneWayTurnoverSum * annMult,
-      totalFeesRmb: Math.round(totalFeesRmb),
-      feeDragPct: feeDragSum * annMult,
-      minFeeHits,
+      totalTrades: stkFull.trades + stkResize.trades + etfFull.trades + etfResize.trades,
+      annualTurnover: stkFull.annTurnover + stkResize.annTurnover + etfFull.annTurnover + etfResize.annTurnover,
+      totalFeesRmb: stkFull.feesRmb + stkResize.feesRmb + etfFull.feesRmb + etfResize.feesRmb,
+      feeDragPct: stkFull.feeDragPct + stkResize.feeDragPct + etfFull.feeDragPct + etfResize.feeDragPct,
+      minFeeHits: stkFull.minFeeHits + stkResize.minFeeHits + etfFull.minFeeHits + etfResize.minFeeHits,
       slippageBps: opts.slippageBps ?? 0,
-      parkMode: opts.parkMode,
-      driftBand: opts.driftBand,
-      minTradeRmb: opts.minTradeRmb,
+      parkMode,
+      stkDriftBand: opts.stkDriftBand,
+      etfDriftBand: opts.etfDriftBand,
+      stkMinTradeRmb: opts.stkMinTradeRmb,
+      freezeStkResize: Boolean(opts.freezeStkResize),
       parkEtfUsed: parkEtfSet.size > 0 ? [...parkEtfSet].join('/') : undefined,
+      buckets: { stkFull, stkResize, etfFull, etfResize },
+      topTickers,
     },
   };
 }
@@ -802,11 +852,6 @@ function pct(v: number | undefined | null): string {
   return `${(v * 100).toFixed(2)}%`;
 }
 
-function signedPct(v: number | undefined | null): string {
-  if (typeof v !== 'number' || !Number.isFinite(v)) return '-';
-  return `${v >= 0 ? '+' : ''}${(v * 100).toFixed(2)}%`;
-}
-
 function num(v: number | undefined | null): string {
   if (typeof v !== 'number' || !Number.isFinite(v)) return '-';
   return v.toFixed(2);
@@ -814,9 +859,7 @@ function num(v: number | undefined | null): string {
 
 function appendStepSummary(md: string) {
   const sumFile = process.env.GITHUB_STEP_SUMMARY;
-  if (sumFile) {
-    fs.appendFileSync(sumFile, md + '\n', 'utf8');
-  }
+  if (sumFile) fs.appendFileSync(sumFile, md + '\n', 'utf8');
 }
 
 async function runAuditMode() {
@@ -941,21 +984,7 @@ async function runAuditMode() {
   };
 
   fs.writeFileSync(path.join(OUT_DIR, 'audit-meta.json'), JSON.stringify(report, null, 2), 'utf8');
-
-  const lines = [
-    `## 样本池与幸存者偏差审计 (${report.dateStart} ~ ${report.dateEnd})`,
-    `- 总交易日: \`${T}\` | 日期错位: \`${dateMismatchCount}\` | 沪深300 年化: **${pct(csi300Cagr)}** | 中证1000 年化: **${pct(csi1000Cagr)}**`,
-    '',
-    '| 池子 | 总数 | 最新活跃 | 2026前终止 | 2025前终止 | ST | 2020+新发 | 复权等权年化 | 等权最大回撤 | 倍数 |',
-    '| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
-    ...report.universes.map(
-      (u) =>
-        `| ${u.label} | ${u.total} | ${u.aliveLast} | ${u.pre2026End} | ${u.pre2025End} | ${u.stCount} | ${u.post2020} | ${pct(u.ewCagr)} | ${u.ewMaxDd !== null ? `-${pct(u.ewMaxDd)}` : '-'} | ${u.ewMult !== null ? `${u.ewMult.toFixed(2)}x` : '-'} |`
-    ),
-  ];
-  const md = lines.join('\n');
-  console.log(md);
-  appendStepSummary(md);
+  console.log(`Audit meta written (${report.dateStart} ~ ${report.dateEnd}, T=${T})`);
 }
 
 function runPack(
@@ -991,7 +1020,7 @@ function runPack(
       extra800Nav: eOut.nav,
     });
     console.log(
-      `  [${packLabel}:${id}] 1262=${pct(cOut.metrics.cagr)}/-${pct(cOut.metrics.maxDrawdown)}/Sh${num(cOut.metrics.sharpe)}/TO=${pct(cOut.metrics.avgAnnualTurnover)} | E800=${pct(eOut.metrics.cagr)}/-${pct(eOut.metrics.maxDrawdown)}/Sh${num(eOut.metrics.sharpe)}`
+      `  [${packLabel}:${id}] 1262=${pct(cOut.metrics.cagr)}/-${pct(cOut.metrics.maxDrawdown)}/Sh${num(cOut.metrics.sharpe)}/TO=${pct(cOut.metrics.avgAnnualTurnover)} | E800=${pct(eOut.metrics.cagr)}/-${pct(eOut.metrics.maxDrawdown)}`
     );
   }
 
@@ -1009,7 +1038,7 @@ function runPack(
       extra800Exec: eSa.exec,
     });
     console.log(
-      `  [${packLabel}:${opts.id}] 1262=${pct(cSa.metrics.cagr)}/-${pct(cSa.metrics.maxDrawdown)}/Sh${num(cSa.metrics.sharpe)}/Cal${num(cSa.metrics.calmar)} (H=${cSa.exec.avgHoldings} TO=${pct(cSa.exec.annualTurnover)} Fee=${pct(cSa.exec.feeDragPct)}) | E800=${pct(eSa.metrics.cagr)}/-${pct(eSa.metrics.maxDrawdown)}/Sh${num(eSa.metrics.sharpe)}`
+      `  [${packLabel}:${opts.id}] 1262=${pct(cSa.metrics.cagr)}/-${pct(cSa.metrics.maxDrawdown)}/Cal${num(cSa.metrics.calmar)} (TO=${pct(cSa.exec.annualTurnover)} Fee=${pct(cSa.exec.feeDragPct)} MinH=${cSa.exec.minFeeHits}) | E800=${pct(eSa.metrics.cagr)}/-${pct(eSa.metrics.maxDrawdown)}/Cal${num(eSa.metrics.calmar)}`
     );
   }
 
@@ -1027,90 +1056,96 @@ async function runSweepMode() {
   if (!sds) throw new Error('Missing stock dataset');
   const extraSds = sliceStockDataset(sds, BASE_SPLIT_COUNT, sds.stocks.length);
 
-  console.log(`[Shard ${shard}/${shards}] Round 14 zero-lag & turnover sweep (useMinuteExec=${useMinuteExec})`);
+  console.log(`[Shard ${shard}/${shards}] Round 15 turnover X-ray & asymmetric friction sweep (useMinuteExec=${useMinuteExec})`);
 
   let out: { results: CandidateResult[]; sharedDates: string[] } = { results: [], sharedDates: [] };
 
   if (shard === 0) {
-    const p: PackKey = 'live';
-    out = runPack(p, 'LIVE (lot=2,h10,k14,db4%)', ds, sds, extraSds, useMinuteExec, {}, [
-      { id: 'SA_live_lag1_h10_b02', pack: p, description: 'R13对照(T+2晚1日) | h10, drift=2%', principalRmb: 100_000, maxHoldings: 10, signalTiming: 'lag1', driftBand: 0.02, minTradeRmb: 0, parkMode: 'none' },
-      { id: 'SA_live_zlag_h10_b02', pack: p, description: '零延迟现行规则 | h10, drift=2%', principalRmb: 100_000, maxHoldings: 10, signalTiming: 'zero_lag', driftBand: 0.02, minTradeRmb: 0, parkMode: 'none' },
-      { id: 'SA_live_zlag_h12_b02', pack: p, description: '零延迟 | h12, drift=2%', principalRmb: 100_000, maxHoldings: 12, signalTiming: 'zero_lag', driftBand: 0.02, minTradeRmb: 0, parkMode: 'none' },
-      { id: 'SA_live_zlag_h15_b02', pack: p, description: '零延迟 | h15, drift=2%', principalRmb: 100_000, maxHoldings: 15, signalTiming: 'zero_lag', driftBand: 0.02, minTradeRmb: 0, parkMode: 'none' },
-      { id: 'SA_live_zlag_h20_b02', pack: p, description: '零延迟 | h20, drift=2%', principalRmb: 100_000, maxHoldings: 20, signalTiming: 'zero_lag', driftBand: 0.02, minTradeRmb: 0, parkMode: 'none' },
-      { id: 'SA_live_zlag_h30_b02', pack: p, description: '零延迟 | h30(近似不限), drift=2%', principalRmb: 100_000, maxHoldings: 30, signalTiming: 'zero_lag', driftBand: 0.02, minTradeRmb: 0, parkMode: 'none' },
-      { id: 'SA_live_zlag_h10_b03_m35k_park', pack: p, description: '零延迟 | h10, drift=3%, min¥3.5k, 扫国债', principalRmb: 100_000, maxHoldings: 10, signalTiming: 'zero_lag', driftBand: 0.03, minTradeRmb: 3500, parkMode: 'bond' },
-      { id: 'SA_live_zlag_h15_b03_m35k_park', pack: p, description: '零延迟 | h15, drift=3%, min¥3.5k, 扫国债', principalRmb: 100_000, maxHoldings: 15, signalTiming: 'zero_lag', driftBand: 0.03, minTradeRmb: 3500, parkMode: 'bond' },
-      { id: 'SA_live_zlag_h20_b03_m35k_park', pack: p, description: '零延迟 | h20, drift=3%, min¥3.5k, 扫国债', principalRmb: 100_000, maxHoldings: 20, signalTiming: 'zero_lag', driftBand: 0.03, minTradeRmb: 3500, parkMode: 'bond' },
-      { id: 'SA_live_zlag_h10_b02_1m', pack: p, description: '¥100万粒度对照 | h10, drift=2%', principalRmb: 1_000_000, maxHoldings: 10, signalTiming: 'zero_lag', driftBand: 0.02, minTradeRmb: 0, parkMode: 'none' },
-      { id: 'SA_live_zlag_h15_b02_1m', pack: p, description: '¥100万粒度对照 | h15, drift=2%', principalRmb: 1_000_000, maxHoldings: 15, signalTiming: 'zero_lag', driftBand: 0.02, minTradeRmb: 0, parkMode: 'none' },
-      { id: 'SA_live_zlag_h10_b02_slip5', pack: p, description: '压力测试+5bps | h10, drift=2%', principalRmb: 100_000, maxHoldings: 10, signalTiming: 'zero_lag', driftBand: 0.02, minTradeRmb: 0, parkMode: 'none', slippageBps: 5 },
-      { id: 'SA_live_zlag_h15_b03_m35k_park_slip5', pack: p, description: '压力测试+5bps | h15, drift=3%, min¥3.5k, 扫国债', principalRmb: 100_000, maxHoldings: 15, signalTiming: 'zero_lag', driftBand: 0.03, minTradeRmb: 3500, parkMode: 'bond', slippageBps: 5 },
-    ]);
-  } else if (shard === 1) {
-    const p: PackKey = 'sq';
+    const p: PackKey = 'sq_base';
     out = runPack(
       p,
-      'SQ (lot=0 single-quant)',
+      'SQ_BASE (LIVE v10.3)',
       ds,
       sds,
       extraSds,
       useMinuteExec,
       { strictLotExecMode: 0 },
       [
-        { id: 'SA_sq_zlag_h10_b02', pack: p, description: '去双重整手 | h10, drift=2%', principalRmb: 100_000, maxHoldings: 10, signalTiming: 'zero_lag', driftBand: 0.02, minTradeRmb: 0, parkMode: 'none' },
-        { id: 'SA_sq_zlag_h12_b02', pack: p, description: '去双重整手 | h12, drift=2%', principalRmb: 100_000, maxHoldings: 12, signalTiming: 'zero_lag', driftBand: 0.02, minTradeRmb: 0, parkMode: 'none' },
-        { id: 'SA_sq_zlag_h15_b02', pack: p, description: '去双重整手 | h15, drift=2%', principalRmb: 100_000, maxHoldings: 15, signalTiming: 'zero_lag', driftBand: 0.02, minTradeRmb: 0, parkMode: 'none' },
-        { id: 'SA_sq_zlag_h20_b02', pack: p, description: '去双重整手 | h20, drift=2%', principalRmb: 100_000, maxHoldings: 20, signalTiming: 'zero_lag', driftBand: 0.02, minTradeRmb: 0, parkMode: 'none' },
-        { id: 'SA_sq_zlag_h30_b02', pack: p, description: '去双重整手 | h30, drift=2%', principalRmb: 100_000, maxHoldings: 30, signalTiming: 'zero_lag', driftBand: 0.02, minTradeRmb: 0, parkMode: 'none' },
-        { id: 'SA_sq_zlag_h15_b03_m35k_park', pack: p, description: '去双重整手 | h15, drift=3%, min¥3.5k, 扫国债', principalRmb: 100_000, maxHoldings: 15, signalTiming: 'zero_lag', driftBand: 0.03, minTradeRmb: 3500, parkMode: 'bond' },
-        { id: 'SA_sq_zlag_h20_b03_m35k_park', pack: p, description: '去双重整手 | h20, drift=3%, min¥3.5k, 扫国债', principalRmb: 100_000, maxHoldings: 20, signalTiming: 'zero_lag', driftBand: 0.03, minTradeRmb: 3500, parkMode: 'bond' },
-        { id: 'SA_sq_zlag_h15_b02_1m', pack: p, description: '去双重整手 ¥100万 | h15, drift=2%', principalRmb: 1_000_000, maxHoldings: 15, signalTiming: 'zero_lag', driftBand: 0.02, minTradeRmb: 0, parkMode: 'none' },
-        { id: 'SA_sq_zlag_h15_b03_m35k_park_slip5', pack: p, description: '去双重整手 +5bps | h15, drift=3%, min¥3.5k, 扫国债', principalRmb: 100_000, maxHoldings: 15, signalTiming: 'zero_lag', driftBand: 0.03, minTradeRmb: 3500, parkMode: 'bond', slippageBps: 5 },
+        { id: 'SA_sq_b02', pack: p, description: '对照 | stk=2%, etf=2%, min=0', principalRmb: 100_000, stkDriftBand: 0.02, etfDriftBand: 0.02, stkMinTradeRmb: 0 },
+        { id: 'SA_sq_b03_m35k', pack: p, description: '现行新live | stk=3%, etf=3%, min=¥3.5k', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, collectTopTickers: true },
+        { id: 'SA_sq_stk5_etf2', pack: p, description: '非对称 | stk=5%, etf=2%, min=¥5k', principalRmb: 100_000, stkDriftBand: 0.05, etfDriftBand: 0.02, stkMinTradeRmb: 5000 },
+        { id: 'SA_sq_stk6_etf3', pack: p, description: '非对称 | stk=6%, etf=3%, min=¥5k', principalRmb: 100_000, stkDriftBand: 0.06, etfDriftBand: 0.03, stkMinTradeRmb: 5000 },
+        { id: 'SA_sq_stk8_etf3', pack: p, description: '非对称 | stk=8%, etf=3%, min=¥8k', principalRmb: 100_000, stkDriftBand: 0.08, etfDriftBand: 0.03, stkMinTradeRmb: 8000 },
+        { id: 'SA_sq_stk_noresize', pack: p, description: '冻结股票微调 | 仅全进全出 + etf=3%', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 0, freezeStkResize: true, collectTopTickers: true },
+        { id: 'SA_sq_stk_noresize_park', pack: p, description: '冻结股票微调 + 扫国债ETF', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 0, freezeStkResize: true, parkMode: 'bond' },
+        { id: 'SA_sq_stk_noresize_1m', pack: p, description: '冻结股票微调 ¥100万对照', principalRmb: 1_000_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 0, freezeStkResize: true },
+        { id: 'SA_sq_b03_m35k_slip5', pack: p, description: '现行新live +5bps压力测试', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, slippageBps: 5 },
+        { id: 'SA_sq_stk_noresize_slip5', pack: p, description: '冻结股票微调 +5bps压力测试', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 0, freezeStkResize: true, slippageBps: 5 },
       ]
     );
-  } else if (shard === 2) {
-    const p: PackKey = 'lowto';
+  } else if (shard === 1) {
+    const p: PackKey = 'sq_slow_etf';
     out = runPack(
       p,
-      'LOWTO (lot=2,h15,k18,db6%)',
-      ds,
-      sds,
-      extraSds,
-      useMinuteExec,
-      { satSmHold: 15, satSmKeep: 18, satRebalDeadband: 0.06 },
-      [
-        { id: 'SA_lowto_zlag_h10_b02', pack: p, description: '降换手(hold15/keep18/db6%) | h10, drift=2%', principalRmb: 100_000, maxHoldings: 10, signalTiming: 'zero_lag', driftBand: 0.02, minTradeRmb: 0, parkMode: 'none' },
-        { id: 'SA_lowto_zlag_h15_b02', pack: p, description: '降换手 | h15, drift=2%', principalRmb: 100_000, maxHoldings: 15, signalTiming: 'zero_lag', driftBand: 0.02, minTradeRmb: 0, parkMode: 'none' },
-        { id: 'SA_lowto_zlag_h15_b03_m35k_park', pack: p, description: '降换手 | h15, drift=3%, min¥3.5k, 扫国债', principalRmb: 100_000, maxHoldings: 15, signalTiming: 'zero_lag', driftBand: 0.03, minTradeRmb: 3500, parkMode: 'bond' },
-        { id: 'SA_lowto_zlag_h15_b02_1m', pack: p, description: '降换手 ¥100万 | h15, drift=2%', principalRmb: 1_000_000, maxHoldings: 15, signalTiming: 'zero_lag', driftBand: 0.02, minTradeRmb: 0, parkMode: 'none' },
-        { id: 'SA_lowto_zlag_h15_b03_m35k_park_slip5', pack: p, description: '降换手 +5bps | h15, drift=3%, min¥3.5k, 扫国债', principalRmb: 100_000, maxHoldings: 15, signalTiming: 'zero_lag', driftBand: 0.03, minTradeRmb: 3500, parkMode: 'bond', slippageBps: 5 },
-      ]
-    );
-  } else if (shard === 3) {
-    const p: PackKey = 'medto';
-    out = runPack(
-      p,
-      'MEDTO (lot=0,h12,k20,db6%,etf30%)',
+      'SQ_SLOW_ETF (etf30/h22/minH10-12/db6)',
       ds,
       sds,
       extraSds,
       useMinuteExec,
       {
         strictLotExecMode: 0,
-        satSmHold: 12,
-        satSmKeep: 20,
-        satRebalDeadband: 0.06,
         etfRebalThresh: 0.30,
+        hedgeRebalThresh: 0.22,
+        etfMinHoldT0: 10,
+        etfMinHoldT1: 12,
+        rebalDeadband: 0.06,
+        rebalDeadbandStk: 0.05,
       },
       [
-        { id: 'SA_medto_zlag_h10_b02', pack: p, description: '中降换手+单次整手 | h10, drift=2%', principalRmb: 100_000, maxHoldings: 10, signalTiming: 'zero_lag', driftBand: 0.02, minTradeRmb: 0, parkMode: 'none' },
-        { id: 'SA_medto_zlag_h15_b02', pack: p, description: '中降换手+单次整手 | h15, drift=2%', principalRmb: 100_000, maxHoldings: 15, signalTiming: 'zero_lag', driftBand: 0.02, minTradeRmb: 0, parkMode: 'none' },
-        { id: 'SA_medto_zlag_h20_b02', pack: p, description: '中降换手+单次整手 | h20, drift=2%', principalRmb: 100_000, maxHoldings: 20, signalTiming: 'zero_lag', driftBand: 0.02, minTradeRmb: 0, parkMode: 'none' },
-        { id: 'SA_medto_zlag_h15_b03_m35k_park', pack: p, description: '中降换手+单次整手 | h15, drift=3%, min¥3.5k, 扫国债', principalRmb: 100_000, maxHoldings: 15, signalTiming: 'zero_lag', driftBand: 0.03, minTradeRmb: 3500, parkMode: 'bond' },
-        { id: 'SA_medto_zlag_h15_b02_1m', pack: p, description: '中降换手+单次整手 ¥100万 | h15, drift=2%', principalRmb: 1_000_000, maxHoldings: 15, signalTiming: 'zero_lag', driftBand: 0.02, minTradeRmb: 0, parkMode: 'none' },
-        { id: 'SA_medto_zlag_h15_b03_m35k_park_slip5', pack: p, description: '中降换手+单次整手 +5bps | h15, drift=3%, min¥3.5k, 扫国债', principalRmb: 100_000, maxHoldings: 15, signalTiming: 'zero_lag', driftBand: 0.03, minTradeRmb: 3500, parkMode: 'bond', slippageBps: 5 },
+        { id: 'SA_slowetf_b03_m35k', pack: p, description: '慢ETF | stk=3%, etf=3%, min=¥3.5k', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, collectTopTickers: true },
+        { id: 'SA_slowetf_stk_noresize', pack: p, description: '慢ETF + 冻结股票微调', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 0, freezeStkResize: true },
+        { id: 'SA_slowetf_stk_noresize_park', pack: p, description: '慢ETF + 冻结股票微调 + 扫国债', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 0, freezeStkResize: true, parkMode: 'bond' },
+        { id: 'SA_slowetf_stk_noresize_slip5', pack: p, description: '慢ETF + 冻结股票微调 +5bps', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 0, freezeStkResize: true, slippageBps: 5 },
+      ]
+    );
+  } else if (shard === 2) {
+    const p: PackKey = 'sq_safe1';
+    out = runPack(
+      p,
+      'SQ_SAFE1 (safeParkTopK=1, hedge25, db6)',
+      ds,
+      sds,
+      extraSds,
+      useMinuteExec,
+      {
+        strictLotExecMode: 0,
+        safeParkTopK: 1,
+        hedgeRebalThresh: 0.25,
+        rebalDeadband: 0.06,
+      },
+      [
+        { id: 'SA_safe1_b03_m35k', pack: p, description: '单防御ETF | stk=3%, etf=3%, min=¥3.5k', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500 },
+        { id: 'SA_safe1_stk_noresize', pack: p, description: '单防御ETF + 冻结股票微调', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 0, freezeStkResize: true },
+        { id: 'SA_safe1_stk_noresize_slip5', pack: p, description: '单防御ETF + 冻结股票微调 +5bps', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 0, freezeStkResize: true, slippageBps: 5 },
+      ]
+    );
+  } else if (shard === 3) {
+    const p: PackKey = 'sq_sm_sl08';
+    out = runPack(
+      p,
+      'SQ_SM_SL08 (satSmSl=8% causal T-1 SL)',
+      ds,
+      sds,
+      extraSds,
+      useMinuteExec,
+      {
+        strictLotExecMode: 0,
+        satSmSl: 0.08,
+      },
+      [
+        { id: 'SA_sl08_b03_m35k', pack: p, description: '个股8%收盘止损 | stk=3%, etf=3%, min=¥3.5k', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500 },
+        { id: 'SA_sl08_stk_noresize', pack: p, description: '个股8%收盘止损 + 冻结股票微调', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 0, freezeStkResize: true },
+        { id: 'SA_sl08_stk_noresize_slip5', pack: p, description: '个股8%收盘止损 + 冻结股票微调 +5bps', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 0, freezeStkResize: true, slippageBps: 5 },
       ]
     );
   }
@@ -1158,19 +1193,6 @@ async function sendDingTalkSummary(title: string, markdownText: string) {
   console.log('DingTalk sweep summary pushed.');
 }
 
-function buildEnsRowMd(r: CandidateResult): string {
-  const c = r.combined;
-  const e = r.extra800;
-  return `| \`${r.id}\` | ${r.pack} | ${pct(c?.cagr)} | ${c ? `-${pct(c.maxDrawdown)}` : '-'} | ${num(c?.sharpe)} | ${num(c?.calmar)} | ${pct(c?.y2026)} | ${pct(c?.avgAnnualTurnover)} | ${pct(e?.cagr)} | ${e ? `-${pct(e.maxDrawdown)}` : '-'} | ${num(e?.sharpe)} | ${num(e?.calmar)} | ${pct(e?.y2026)} |`;
-}
-
-function buildSaDiagRowMd(r: CandidateResult): string {
-  const c = r.combined;
-  const e = r.extra800;
-  const dc = r.combinedExec;
-  return `| \`${r.id}\` | ${pct(c?.cagr)} / ${c ? `-${pct(c.maxDrawdown)}` : '-'} | ${num(c?.sharpe)} | ${num(c?.calmar)} | ${pct(c?.y2026)} | ${pct(e?.cagr)} / ${e ? `-${pct(e.maxDrawdown)}` : '-'} | ${num(e?.sharpe)} | ${pct(e?.y2026)} | ${dc ? dc.avgHoldings.toFixed(1) : '-'} | ${dc ? pct(dc.avgCashPct) : '-'} | ${dc ? pct(dc.annualTurnover) : '-'} | ${dc ? pct(dc.feeDragPct) : '-'} | ${dc ? dc.minFeeHits : '-'} |`;
-}
-
 async function runMergeMode() {
   fs.mkdirSync(OUT_DIR, { recursive: true });
   const files = fs
@@ -1209,10 +1231,10 @@ async function runMergeMode() {
 
   const ult8Ids = V10_ULT8_SLEEVES.map((s) => s.id);
   const packs: Array<{ pack: PackKey; desc: string }> = [
-    { pack: 'live', desc: '现行 (lot=2, hold=10, keep=14, db=4%, etf=20%)' },
-    { pack: 'sq', desc: '单次整手 (lot=0, hold=10, keep=14, db=4%, etf=20%)' },
-    { pack: 'lowto', desc: '降换手 (lot=2, hold=15, keep=18, db=6%, etf=20%)' },
-    { pack: 'medto', desc: '中降换手+单次整手 (lot=0, hold=12, keep=20, db=6%, etf=30%)' },
+    { pack: 'sq_base', desc: '新live (sq 单次整手)' },
+    { pack: 'sq_slow_etf', desc: '慢ETF (etf30/hedge22/minH10-12/db6)' },
+    { pack: 'sq_safe1', desc: '单防御ETF (safeParkTopK=1, hedge25, db6)' },
+    { pack: 'sq_sm_sl08', desc: '个股8%收盘止损 (satSmSl=0.08)' },
   ];
 
   const ensResults: CandidateResult[] = [];
@@ -1244,7 +1266,6 @@ async function runMergeMode() {
 
   const cleanSingleResults: CandidateResult[] = singleResults.map(({ combinedNav: _c, extra800Nav: _e, ...rest }) => rest);
   const saResults = cleanSingleResults.filter((r) => r.group === 'single_acct');
-  const sleeveResults = cleanSingleResults.filter((r) => r.group === 'sleeve');
   const allResults: CandidateResult[] = [...cleanSingleResults, ...ensResults];
 
   let meta: AuditMetaReport | null = null;
@@ -1253,132 +1274,78 @@ async function runMergeMode() {
     meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as AuditMetaReport;
   }
 
-  const csvHeader = [
-    'id',
-    'pack',
-    'group',
-    'description',
-    'c1262_cagr',
-    'c1262_dd',
-    'c1262_sharpe',
-    'c1262_calmar',
-    'c1262_y26',
-    'c1262_to',
-    'e800_cagr',
-    'e800_dd',
-    'e800_sharpe',
-    'e800_calmar',
-    'e800_y26',
-    'sa_max_h',
-    'sa_avg_h',
-    'sa_cash_pct',
-    'sa_park_pct',
-    'sa_to',
-    'sa_fee_drag',
-    'sa_min_fee_hits',
-  ].join(',');
-
-  const csvRows = allResults.map((r) => {
-    const c = r.combined;
-    const e = r.extra800;
-    const dc = r.combinedExec;
-    const esc = (s: string) => `"${s.replace(/"/g, '""')}"`;
-    const f4 = (n?: number | null) => (typeof n === 'number' && Number.isFinite(n) ? n.toFixed(4) : '');
-    return [
-      esc(r.id),
-      esc(r.pack),
-      esc(r.group),
-      esc(r.description),
-      f4(c?.cagr),
-      f4(c?.maxDrawdown),
-      f4(c?.sharpe),
-      f4(c?.calmar),
-      f4(c?.y2026),
-      f4(c?.avgAnnualTurnover),
-      f4(e?.cagr),
-      f4(e?.maxDrawdown),
-      f4(e?.sharpe),
-      f4(e?.calmar),
-      f4(e?.y2026),
-      dc ? String(dc.maxHoldings) : '',
-      dc ? dc.avgHoldings.toFixed(2) : '',
-      f4(dc?.avgCashPct),
-      f4(dc?.avgParkPct),
-      f4(dc?.annualTurnover),
-      f4(dc?.feeDragPct),
-      dc ? String(dc.minFeeHits) : '',
-    ].join(',');
-  });
-
-  fs.writeFileSync(path.join(OUT_DIR, 'sweep_results.csv'), [csvHeader, ...csvRows].join('\n'), 'utf8');
   fs.writeFileSync(
     path.join(OUT_DIR, 'sweep_results.json'),
     JSON.stringify({ generatedAt: new Date().toISOString(), useMinuteExec, meta, results: allResults }, null, 2),
     'utf8'
   );
 
-  const ensHdr = [
-    '| 集成ID | 分组 | 1262年化 | 1262回撤 | Sh | Cal | 26年 | 成员均换手 | **E800年化** | **E800回撤** | **Sh** | **Cal** | **26年** |',
-    '| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
-  ];
+  const csvHeader = 'id,pack,group,c1262_cagr,c1262_dd,c1262_sh,c1262_cal,e800_cagr,e800_dd,e800_sh,e800_cal,sa_to,sa_fee,sa_min_hits';
+  const csvRows = allResults.map((r) => {
+    const c = r.combined;
+    const e = r.extra800;
+    const dc = r.combinedExec;
+    const f4 = (n?: number | null) => (typeof n === 'number' && Number.isFinite(n) ? n.toFixed(4) : '');
+    return [r.id, r.pack, r.group, f4(c?.cagr), f4(c?.maxDrawdown), f4(c?.sharpe), f4(c?.calmar), f4(e?.cagr), f4(e?.maxDrawdown), f4(e?.sharpe), f4(e?.calmar), f4(dc?.annualTurnover), f4(dc?.feeDragPct), dc ? dc.minFeeHits : ''].join(',');
+  });
+  fs.writeFileSync(path.join(OUT_DIR, 'sweep_results.csv'), [csvHeader, ...csvRows].join('\n'), 'utf8');
 
-  const saDiagHdr = [
-    '| 配置ID | 1262 (年化/DD) | Sh | Cal | 26年 | **E800 (年化/DD)** | **Sh** | **26年** | 均持仓 | 均现金% | 单边换手 | 年费拖累 | ¥5低消 |',
-    '| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
-  ];
+  const baseLive = byId.get('SA_sq_b03_m35k');
+  const noResize = byId.get('SA_sq_stk_noresize');
 
-  const saLag1 = byId.get('SA_live_lag1_h10_b02');
-  const saZlag = byId.get('SA_live_zlag_h10_b02');
-  const ensLive = byId.get('ENS_live_iv120');
-
-  const lagGain1262 = saZlag?.combined && saLag1?.combined ? saZlag.combined.cagr - saLag1.combined.cagr : null;
-  const lagGainE800 = saZlag?.extra800 && saLag1?.extra800 ? saZlag.extra800.cagr - saLag1.extra800.cagr : null;
-
-  const saRanked = [...saResults]
-    .filter((r) => r.combined && r.extra800 && !r.id.includes('_1m') && !r.id.includes('slip5') && !r.id.includes('lag1'))
-    .sort(
-      (a, b) =>
-        Math.min(b.combined!.calmar, b.extra800!.calmar) -
-        Math.min(a.combined!.calmar, a.extra800!.calmar)
-    );
+  const xrayRows = [baseLive, noResize]
+    .filter((x): x is CandidateResult => Boolean(x?.combinedExec))
+    .flatMap((r) => {
+      const b = r.combinedExec!.buckets;
+      return [
+        `### \`${r.id}\` (总换手 ${pct(r.combinedExec!.annualTurnover)} | 总费拖 ${pct(r.combinedExec!.feeDragPct)} | ¥5低消 ${r.combinedExec!.minFeeHits}次)`,
+        '| 交易桶 | 笔数 | 年化单边换手 | 占总换手 | 年化费拖 | 总费用(¥) | ¥5低消 |',
+        '| :--- | ---: | ---: | ---: | ---: | ---: | ---: |',
+        ...([
+          ['股票全进全出 (BUY/SELL)', b.stkFull],
+          ['股票部分微调 (ADD/REDUCE)', b.stkResize],
+          ['ETF 全进全出 (BUY/SELL)', b.etfFull],
+          ['ETF 部分微调 (ADD/REDUCE)', b.etfResize],
+        ] as Array<[string, BucketStat]>).map(
+          ([label, bs]) =>
+            `| ${label} | ${bs.trades} | ${pct(bs.annTurnover)} | ${pct(r.combinedExec!.annualTurnover > 0 ? bs.annTurnover / r.combinedExec!.annualTurnover : 0)} | ${pct(bs.feeDragPct)} | ${bs.feesRmb} | ${bs.minFeeHits} |`
+        ),
+        ...(r.combinedExec!.topTickers
+          ? [
+              '',
+              '| Top 12 成交标的 | 类型 | 笔数 | 换手占比 | 总费用(¥) |',
+              '| :--- | :--- | ---: | ---: | ---: |',
+              ...r.combinedExec!.topTickers.map(
+                (t) => `| ${t.label} | ${t.assetType} | ${t.trades} | ${pct(t.toSharePct)} | ${t.feesRmb} |`
+              ),
+            ]
+          : []),
+        '',
+      ];
+    });
 
   const mdLines = [
-    `# AV10 第 14 轮：零延迟单账户闭环 + 持仓上限 + 去双重整手 + 降换手终审`,
+    `# AV10 第 15 轮：32× 换手 X 光拆解 + 非对称摩擦手术 + 慢 ETF/单防御/8% 止损终审`,
     `- 生成时间: \`${new Date().toISOString()}\``,
     `- 执行模式: \`${useMinuteExec ? '含真实分钟级分片 (TWAP)' : '纯日线开盘撮合 (快速)'}\``,
-    `- 4 大对照组: \`live\`(现行双整手) / \`sq\`(去双重整手) / \`lowto\`(hold15/keep18/db6%) / \`medto\`(单次整手+hold12/keep20/db6%/etf30%)`,
     '',
-    ...(meta
-      ? [
-          `## 1. 样本池 (${meta.dateStart} ~ ${meta.dateEnd})`,
-          `- 沪深300: **${pct(meta.csi300Cagr)}** | 中证1000: **${pct(meta.csi1000Cagr)}** | 日期错位: \`${meta.dateMismatchCount}\``,
-          '',
-        ]
-      : []),
-    `## 2. 四组理论组合 \`iv120\` 净值与单核平均换手对比`,
-    ...ensHdr,
-    ...ensResults.map(buildEnsRowMd),
+    `## 1. 四组理论组合 \`iv120\` 对比`,
+    '| 集成ID | 分组 | 1262年化 | 1262回撤 | Sh | Cal | 26年 | 成员均换手 | **E800年化** | **E800回撤** | **Sh** | **Cal** | **26年** |',
+    '| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+    ...ensResults.map((r) => {
+      const c = r.combined!, e = r.extra800!;
+      return `| \`${r.id}\` | ${r.pack} | ${pct(c.cagr)} | -${pct(c.maxDrawdown)} | ${num(c.sharpe)} | ${num(c.calmar)} | ${pct(c.y2026)} | ${pct(c.avgAnnualTurnover)} | ${pct(e.cagr)} | -${pct(e.maxDrawdown)} | ${num(e.sharpe)} | ${num(e.calmar)} | ${pct(e.y2026)} |`;
+    }),
     '',
-    `## 3. 零延迟修复验证（R13 晚1日 vs R14 严格零延迟）`,
-    ...(saLag1 && saZlag && ensLive
-      ? [
-          `- 理论 \`ENS_live_iv120\`: 1262 **${pct(ensLive.combined?.cagr)} / -${pct(ensLive.combined?.maxDrawdown)}** | E800 **${pct(ensLive.extra800?.cagr)} / -${pct(ensLive.extra800?.maxDrawdown)}**`,
-          `- R13 晚1日 \`SA_live_lag1_h10_b02\`: 1262 **${pct(saLag1.combined?.cagr)} / -${pct(saLag1.combined?.maxDrawdown)}** | E800 **${pct(saLag1.extra800?.cagr)} / -${pct(saLag1.extra800?.maxDrawdown)}**`,
-          `- R14 零延迟 \`SA_live_zlag_h10_b02\`: 1262 **${pct(saZlag.combined?.cagr)} / -${pct(saZlag.combined?.maxDrawdown)}** (Δ年化 **${signedPct(lagGain1262)}**) | E800 **${pct(saZlag.extra800?.cagr)} / -${pct(saZlag.extra800?.maxDrawdown)}** (Δ年化 **${signedPct(lagGainE800)}**)`,
-          '',
-        ]
-      : []),
-    `## 4. 单账户 ¥10万 真实整手全矩阵（按双池较低 Calmar 降序 Top 15）`,
-    ...saDiagHdr,
-    ...saRanked.slice(0, 15).map(buildSaDiagRowMd),
-    '',
-    `## 5. 全部单账户配置（含 ¥100万 对照与 +5bps 滑点压力测试）`,
-    ...saDiagHdr,
-    ...saResults.map(buildSaDiagRowMd),
-    '',
-    `## 6. 32 个子核明细`,
-    ...ensHdr,
-    ...sleeveResults.map(buildEnsRowMd),
+    `## 2. 32× 换手四桶 X 光拆解与 Top 12 成交标的 (1262)`,
+    ...xrayRows,
+    `## 3. 单账户 ¥10万 全部配置对比（含 +5bps 滑点压力测试）`,
+    '| 配置ID | 1262 (年化/DD) | Sh | Cal | 26年 | **E800 (年化/DD)** | **Sh** | **Cal** | **26年** | 单边换手 | 年费拖 | ¥5低消 | 股微调换手 | ETF微调换手 |',
+    '| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+    ...saResults.map((r) => {
+      const c = r.combined!, e = r.extra800!, dc = r.combinedExec!;
+      return `| \`${r.id}\` | ${pct(c.cagr)}/-${pct(c.maxDrawdown)} | ${num(c.sharpe)} | ${num(c.calmar)} | ${pct(c.y2026)} | ${pct(e.cagr)}/-${pct(e.maxDrawdown)} | ${num(e.sharpe)} | ${num(e.calmar)} | ${pct(e.y2026)} | ${pct(dc.annualTurnover)} | ${pct(dc.feeDragPct)} | ${dc.minFeeHits} | ${pct(dc.buckets.stkResize.annTurnover)} | ${pct(dc.buckets.etfResize.annTurnover)} |`;
+    }),
   ];
 
   const md = mdLines.join('\n');
@@ -1387,41 +1354,29 @@ async function runMergeMode() {
   appendStepSummary(md);
 
   if (process.env.PUSH_DINGTALK_ENABLED === 'true') {
-    const top5 = saRanked
+    const ranked = [...saResults]
+      .filter((r) => r.combined && r.extra800 && !r.id.includes('_1m') && !r.id.includes('slip5'))
+      .sort((a, b) => Math.min(b.combined!.calmar, b.extra800!.calmar) - Math.min(a.combined!.calmar, a.extra800!.calmar));
+    const top5 = ranked
       .slice(0, 5)
       .map(
         (r, i) =>
-          `${i + 1}. \`${r.id}\`: 1262 ${pct(r.combined?.cagr)}/-${pct(r.combined?.maxDrawdown)}/Cal${num(r.combined?.calmar)} | E800 ${pct(r.extra800?.cagr)}/-${pct(r.extra800?.maxDrawdown)}/Cal${num(r.extra800?.calmar)} | TO${pct(r.combinedExec?.annualTurnover)}`
+          `${i + 1}. \`${r.id}\`: 1262 ${pct(r.combined?.cagr)}/-${pct(r.combined?.maxDrawdown)}/Cal${num(r.combined?.calmar)} | E800 ${pct(r.extra800?.cagr)}/-${pct(r.extra800?.maxDrawdown)} | TO${pct(r.combinedExec?.annualTurnover)}`
       )
       .join('\n');
-    const summaryText = [
-      `### V10 第 14 轮零延迟单账户 & 降换手终审完成`,
-      saZlag && saLag1
-        ? `- 消除晚1日偏差: 1262 **${signedPct(lagGain1262)}** | E800 **${signedPct(lagGainE800)}**`
-        : '',
-      '',
-      '**单账户 ¥10万 双池最低 Calmar Top 5:**',
-      top5 || '- 暂无',
-      '',
-      '完整报告请打开 GitHub Actions 页面的 Summary 或查看 `audit-results` 分支。',
-    ]
-      .filter(Boolean)
-      .join('\n');
-    await sendDingTalkSummary('V10 第 14 轮报告已生成', summaryText);
+    await sendDingTalkSummary(
+      'V10 第 15 轮报告已生成',
+      `### V10 第 15 轮换手 X 光与非对称摩擦手术完成\n\n**双池最低 Calmar Top 5:**\n${top5}`
+    );
   }
 }
 
 async function main() {
   const mode = getArg('mode', 'audit') as Mode;
-  if (mode === 'audit') {
-    await runAuditMode();
-  } else if (mode === 'sweep') {
-    await runSweepMode();
-  } else if (mode === 'merge') {
-    await runMergeMode();
-  } else {
-    throw new Error(`Unknown --mode=${mode}`);
-  }
+  if (mode === 'audit') await runAuditMode();
+  else if (mode === 'sweep') await runSweepMode();
+  else if (mode === 'merge') await runMergeMode();
+  else throw new Error(`Unknown --mode=${mode}`);
 }
 
 main().catch((err) => {
