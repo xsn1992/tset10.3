@@ -4947,7 +4947,8 @@ function runCoreSimulation(
   recordDetails: boolean,
   customStockDataset?: RealStockDataset | null,
   v6Tuning?: Partial<V6TuningParams>,
-  captureBaseSnaps = 0
+  captureBaseSnaps = 0,
+  captureDailyTargets = false
 ) {
   const useV4 = Boolean(config.useV4StockAlpha && config.useV3AlphaEnhancement);
   const useV10 = Boolean(config.useV10Alpha && useV4);
@@ -4978,7 +4979,8 @@ function runCoreSimulation(
           resolvedStockDataset,
           { ...v6p, satDomRepl: 0, satBondCarve: 0, satDirectShare: 0 },
           2,
-          null
+          null,
+          false
         );
         return {
           capturedSnaps: sub.capturedSnaps,
@@ -4994,7 +4996,8 @@ function runCoreSimulation(
     customStockDataset,
     v6Tuning,
     captureBaseSnaps,
-    coreBookSim
+    coreBookSim,
+    captureDailyTargets
   );
 }
 
@@ -5005,8 +5008,11 @@ function runCoreSimulationPass(
   customStockDataset?: RealStockDataset | null,
   v6Tuning?: Partial<V6TuningParams>,
   captureBaseSnaps = 0,
-  coreBookSim: CoreBookSnapCarrier | null = null
+  coreBookSim: CoreBookSnapCarrier | null = null,
+  captureDailyTargets = false
 ) {
+  const dailyTargetsByDate: Record<string, Record<string, number>> | undefined =
+    captureDailyTargets ? {} : undefined;
   const etfIdxById = new Map<string, number>();
   const etfMetaById = new Map<string, RealEtfMeta>();
   for (const e of dataset.etfs) {
@@ -5552,6 +5558,10 @@ function runCoreSimulationPass(
         v6p.keepStockBudgetFirst
       );
       snap.targetWeights = rawTargetWeights;
+    }
+
+    if (dailyTargetsByDate) {
+      dailyTargetsByDate[barDate] = { ...rawTargetWeights };
     }
 
     // 1. Mark-to-market entering portfolio at t open (only previously held positions earn overnight gap)
@@ -7166,6 +7176,7 @@ function runCoreSimulationPass(
     profitFactor,
     avgTurnover,
     totalCostPct,
+    dailyTargetsByDate,
     series,
     evalSamples,
     allocEffectSum,
@@ -7977,7 +7988,8 @@ export function evalCoreSimulationMetrics(
   userConfig: Partial<BacktestConfig> = {},
   customDataset?: RealMarketDataset,
   customStockDataset?: RealStockDataset | null,
-  v6Tuning?: Partial<V6TuningParams>
+  v6Tuning?: Partial<V6TuningParams>,
+  captureDailyTargets = false
 ) {
   const config: BacktestConfig = {
     ...DEFAULT_BACKTEST_CONFIG,
@@ -7991,7 +8003,7 @@ export function evalCoreSimulationMetrics(
     !v6Tuning;
   const sim = isV10Ensemble
     ? buildBlendedV10Ult8Sim(dataset, config, false, customStockDataset)
-    : runCoreSimulation(dataset, config, false, customStockDataset, v6Tuning);
+    : runCoreSimulation(dataset, config, false, customStockDataset, v6Tuning, 0, captureDailyTargets);
   const yearlyStats = computeYearlyStats(sim.series, dataset.tradingDaysPerYear);
   const y26 = yearlyStats.find((y) => y.year === '2026');
   return {
@@ -8000,10 +8012,15 @@ export function evalCoreSimulationMetrics(
     sharpe: sim.sharpe,
     calmar: sim.calmar,
     annualVol: sim.annualVol,
+    avgTurnover: sim.avgTurnover,
+    totalCostPct: sim.totalCostPct,
     y2026: y26?.strategyReturn ?? 0,
     y2026Dd: y26?.maxDrawdown ?? 0,
     yearlyStats,
     series: sim.series,
+    ...(captureDailyTargets && 'dailyTargetsByDate' in sim
+      ? { dailyTargetsByDate: sim.dailyTargetsByDate }
+      : {}),
   };
 }
 
