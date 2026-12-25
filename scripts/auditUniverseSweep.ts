@@ -1070,17 +1070,24 @@ function filterDefensiveEtfs(ds: RealMarketDataset, keepDefensiveIds: Set<string
     }
   }
   const pick = <T,>(arr: T[]): T[] => keepIndices.map((idx) => arr[idx]);
+  const etfs = keepIndices.map((idx, newIdx) => ({ ...ds.etfs[idx], idx: newIdx }));
+  const retMat = pick(ds.retMat);
+  for (let i = 0; i < etfs.length; i++) {
+    if (etfs[i].idx !== i || !retMat[i]) {
+      throw new Error(`filterDefensiveEtfs alignment failed at i=${i}`);
+    }
+  }
   return {
     dataset: {
       ...ds,
-      etfs: pick(ds.etfs),
+      etfs,
       adjCloseMat: pick(ds.adjCloseMat),
       rawCloseMat: pick(ds.rawCloseMat),
       openMat: pick(ds.openMat),
       highMat: pick(ds.highMat),
       lowMat: pick(ds.lowMat),
       amtWanMat: pick(ds.amtWanMat),
-      retMat: pick(ds.retMat),
+      retMat,
     },
     keptTotal: keepIndices.length,
     droppedDef,
