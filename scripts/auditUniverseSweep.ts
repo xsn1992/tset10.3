@@ -18,7 +18,7 @@ import {
 import { EquityPoint } from '../src/quant/types';
 
 type Mode = 'audit' | 'sweep' | 'merge';
-type PackKey = 'slow_mild' | 'slow_mid' | 'slow_strong' | 'sticky_bg';
+type PackKey = 'full_pool' | 'dedup_wide' | 'dedup_core' | 'dedup_ultra';
 
 interface BucketStat {
   trades: number;
@@ -1045,6 +1045,63 @@ function runPack(
   return { results, sharedDates };
 }
 
+const DEFENSIVE_ETF_SECTORS = new Set(['黄金/贵金属避险', '现金/短融货基', '利率/信用债券']);
+
+function filterDefensiveEtfs(ds: RealMarketDataset, keepDefensiveIds: Set<string>): {
+  dataset: RealMarketDataset;
+  keptTotal: number;
+  droppedDef: number;
+  keptDef: number;
+} {
+  const keepIndices: number[] = [];
+  let droppedDef = 0;
+  let keptDef = 0;
+  for (let i = 0; i < ds.etfs.length; i++) {
+    const e = ds.etfs[i];
+    if (DEFENSIVE_ETF_SECTORS.has(e.sector)) {
+      if (keepDefensiveIds.has(e.id)) {
+        keepIndices.push(i);
+        keptDef++;
+      } else {
+        droppedDef++;
+      }
+    } else {
+      keepIndices.push(i);
+    }
+  }
+  const pick = <T,>(arr: T[]): T[] => keepIndices.map((idx) => arr[idx]);
+  return {
+    dataset: {
+      ...ds,
+      etfs: pick(ds.etfs),
+      adjCloseMat: pick(ds.adjCloseMat),
+      rawCloseMat: pick(ds.rawCloseMat),
+      openMat: pick(ds.openMat),
+      highMat: pick(ds.highMat),
+      lowMat: pick(ds.lowMat),
+      amtWanMat: pick(ds.amtWanMat),
+      retMat: pick(ds.retMat),
+    },
+    keptTotal: keepIndices.length,
+    droppedDef,
+    keptDef,
+  };
+}
+
+function calcEx26Cagr(cagr: number, y26: number, dates: string[]): number {
+  if (dates.length < 2) return cagr;
+  const d0 = Date.parse(`${dates[0]}T00:00:00Z`);
+  const d1 = Date.parse(`${dates[dates.length - 1]}T00:00:00Z`);
+  const d26 = Date.parse('2026-01-01T00:00:00Z');
+  const msYear = 365.25 * 24 * 3600 * 1000;
+  const tTot = (d1 - d0) / msYear;
+  const tPre = (d26 - d0) / msYear;
+  if (!(tTot > 1 && tPre > 1)) return cagr;
+  const totMult = Math.pow(1 + cagr, tTot);
+  const preMult = totMult / Math.max(0.01, 1 + y26);
+  return Math.pow(preMult, 1 / tPre) - 1;
+}
+
 async function runSweepMode() {
   fs.mkdirSync(OUT_DIR, { recursive: true });
   const shard = Number(getArg('shard', '0'));
@@ -1056,7 +1113,7 @@ async function runSweepMode() {
   if (!sds) throw new Error('Missing stock dataset');
   const extraSds = sliceStockDataset(sds, BASE_SPLIT_COUNT, sds.stocks.length);
 
-  console.log(`[Shard ${shard}/${shards}] Round 16 (final): slow_etf plateau + bond/gold holdBonus stickiness (useMinuteExec=${useMinuteExec})`);
+  console.log(`[Shard ${shard}/${shards}] Round 17: Defensive ETF pool deduplication A/B (live v10.3 params, useMinuteExec=${useMinuteExec})`);
 
   let out: { results: CandidateResult[]; sharedDates: string[] } = { results: [], sharedDates: [] };
 
@@ -1101,82 +1158,82 @@ async function runSweepMode() {
     },
   ];
 
+  const liveOverride: Partial<V6TuningParams> = { strictLotExecMode: 0 };
+
   if (shard === 0) {
-    const p: PackKey = 'slow_mild';
+    const p: PackKey = 'full_pool';
     out = runPack(
       p,
-      'SLOW_MILD (etf25/h18/minH9-10/db5/stk4)',
+      'FULL_POOL (58 defensive ETFs, LIVE v10.3)',
       ds,
       sds,
       extraSds,
       useMinuteExec,
-      {
-        strictLotExecMode: 0,
-        etfRebalThresh: 0.25,
-        hedgeRebalThresh: 0.18,
-        etfMinHoldT0: 9,
-        etfMinHoldT1: 10,
-        rebalDeadband: 0.05,
-        rebalDeadbandStk: 0.04,
-      },
-      buildSaChecks(p, '慢ETF轻档')
+      liveOverride,
+      buildSaChecks(p, '全量ETF池(现行v10.3)', true)
     );
   } else if (shard === 1) {
-    const p: PackKey = 'slow_mid';
+    const p: PackKey = 'dedup_wide';
+    const keep = new Set([
+      'sh518880', // 黄金ETF华安
+      'sh511880', // 银华日利ETF (anchor)
+      'sh511360', // 短融ETF海富通
+      'sh511010', // 国债ETF国泰 5Y (anchor)
+      'sh511260', // 十年国债ETF国泰 10Y
+      'sh511090', // 30年国债ETF鹏扬 30Y
+      'sh511220', // 城投债ETF海富通
+    ]);
+    const filt = filterDefensiveEtfs(ds, keep);
+    console.log(`  [${p}] ETFs=${filt.keptTotal} (keptDef=${filt.keptDef}, droppedDef=${filt.droppedDef})`);
     out = runPack(
       p,
-      'SLOW_MID (etf30/h22/minH10-12/db6/stk5)',
-      ds,
+      'DEDUP_WIDE (58->7: 1金/2货短/3国债/1城投)',
+      filt.dataset,
       sds,
       extraSds,
       useMinuteExec,
-      {
-        strictLotExecMode: 0,
-        etfRebalThresh: 0.30,
-        hedgeRebalThresh: 0.22,
-        etfMinHoldT0: 10,
-        etfMinHoldT1: 12,
-        rebalDeadband: 0.06,
-        rebalDeadbandStk: 0.05,
-      },
-      buildSaChecks(p, '慢ETF中档(R15原位)', true)
+      liveOverride,
+      buildSaChecks(p, '精简7只防御ETF', true)
     );
   } else if (shard === 2) {
-    const p: PackKey = 'slow_strong';
+    const p: PackKey = 'dedup_core';
+    const keep = new Set([
+      'sh518880', // 黄金ETF华安
+      'sh511880', // 银华日利ETF (anchor)
+      'sh511010', // 国债ETF国泰 5Y (anchor)
+      'sh511260', // 十年国债ETF国泰 10Y
+      'sh511090', // 30年国债ETF鹏扬 30Y
+    ]);
+    const filt = filterDefensiveEtfs(ds, keep);
+    console.log(`  [${p}] ETFs=${filt.keptTotal} (keptDef=${filt.keptDef}, droppedDef=${filt.droppedDef})`);
     out = runPack(
       p,
-      'SLOW_STRONG (etf36/h26/minH12-14/db7/stk6)',
-      ds,
+      'DEDUP_CORE (58->5: 1金/1货/3国债)',
+      filt.dataset,
       sds,
       extraSds,
       useMinuteExec,
-      {
-        strictLotExecMode: 0,
-        etfRebalThresh: 0.36,
-        hedgeRebalThresh: 0.26,
-        etfMinHoldT0: 12,
-        etfMinHoldT1: 14,
-        rebalDeadband: 0.07,
-        rebalDeadbandStk: 0.06,
-      },
-      buildSaChecks(p, '慢ETF强档')
+      liveOverride,
+      buildSaChecks(p, '精简5只防御ETF', true)
     );
   } else if (shard === 3) {
-    const p: PackKey = 'sticky_bg';
+    const p: PackKey = 'dedup_ultra';
+    const keep = new Set([
+      'sh518880', // 黄金ETF华安
+      'sh511880', // 银华日利ETF (anchor)
+      'sh511010', // 国债ETF国泰 5Y (anchor)
+    ]);
+    const filt = filterDefensiveEtfs(ds, keep);
+    console.log(`  [${p}] ETFs=${filt.keptTotal} (keptDef=${filt.keptDef}, droppedDef=${filt.droppedDef})`);
     out = runPack(
       p,
-      'STICKY_BG (bondBonus3.2/goldBonus2.8/h22)',
-      ds,
+      'DEDUP_ULTRA (58->3: 1金/1货/1国债)',
+      filt.dataset,
       sds,
       extraSds,
       useMinuteExec,
-      {
-        strictLotExecMode: 0,
-        bondHoldBonus: 3.2,
-        goldHoldBonus: 2.8,
-        hedgeRebalThresh: 0.22,
-      },
-      buildSaChecks(p, '债金粘性加分', true)
+      liveOverride,
+      buildSaChecks(p, '极简3只防御ETF', true)
     );
   }
 
@@ -1261,10 +1318,10 @@ async function runMergeMode() {
 
   const ult8Ids = V10_ULT8_SLEEVES.map((s) => s.id);
   const packs: Array<{ pack: PackKey; desc: string }> = [
-    { pack: 'slow_mild', desc: '慢ETF轻档 (etf25/h18/minH9-10/db5/stk4)' },
-    { pack: 'slow_mid', desc: '慢ETF中档 (etf30/h22/minH10-12/db6/stk5, R15原位)' },
-    { pack: 'slow_strong', desc: '慢ETF强档 (etf36/h26/minH12-14/db7/stk6)' },
-    { pack: 'sticky_bg', desc: '债金粘性加分 (bond3.2/gold2.8/h22)' },
+    { pack: 'full_pool', desc: '全量ETF池 (58只防御ETF, 现行v10.3对照)' },
+    { pack: 'dedup_wide', desc: '精简7只 (518880/511880/511360/511010/511260/511090/511220)' },
+    { pack: 'dedup_core', desc: '精简5只 (518880/511880/511010/511260/511090)' },
+    { pack: 'dedup_ultra', desc: '极简3只 (518880/511880/511010)' },
   ];
 
   const ensResults: CandidateResult[] = [];
@@ -1298,16 +1355,12 @@ async function runMergeMode() {
     buildBlend(`ENS_${p.pack}_iv120`, p.pack, p.desc, memberIds);
   }
   buildBlend(
-    'ENS_plateau_all4',
+    'ENS_dedup_blend',
     'blend',
-    '32核跨档高原集成 (slow_mild+mid+strong+sticky_bg)',
-    packs.flatMap((p) => ult8Ids.map((id) => `${p.pack}_${id}`))
-  );
-  buildBlend(
-    'ENS_mid_plus_sticky',
-    'blend',
-    '16核混合集成 (slow_mid+sticky_bg)',
-    (['slow_mid', 'sticky_bg'] as PackKey[]).flatMap((pk) => ult8Ids.map((id) => `${pk}_${id}`))
+    '24核精简池集成 (dedup_wide+core+ultra)',
+    (['dedup_wide', 'dedup_core', 'dedup_ultra'] as PackKey[]).flatMap((pk) =>
+      ult8Ids.map((id) => `${pk}_${id}`)
+    )
   );
 
   const cleanSingleResults: CandidateResult[] = singleResults.map(({ combinedNav: _c, extra800Nav: _e, ...rest }) => rest);
@@ -1336,10 +1389,12 @@ async function runMergeMode() {
   });
   fs.writeFileSync(path.join(OUT_DIR, 'sweep_results.csv'), [csvHeader, ...csvRows].join('\n'), 'utf8');
 
-  const slowMid = byId.get('SA_slow_mid_b03_m35k');
-  const stickyBg = byId.get('SA_sticky_bg_b03_m35k');
+  const fullSa = byId.get('SA_full_pool_b03_m35k');
+  const wideSa = byId.get('SA_dedup_wide_b03_m35k');
+  const coreSa = byId.get('SA_dedup_core_b03_m35k');
+  const ultraSa = byId.get('SA_dedup_ultra_b03_m35k');
 
-  const xrayRows = [slowMid, stickyBg]
+  const xrayRows = [fullSa, wideSa, coreSa, ultraSa]
     .filter((x): x is CandidateResult => Boolean(x?.combinedExec))
     .flatMap((r) => {
       const b = r.combinedExec!.buckets;
@@ -1371,29 +1426,31 @@ async function runMergeMode() {
     });
 
   const mdLines = [
-    `# AV10 第 16 轮（收官终审）：slow_etf 三档高原 + 债/金ETF粘性加分`,
+    `# AV10 第 17 轮：同质债/货/金 ETF 池去重 A/B 对照（严格零调参）`,
     `- 生成时间: \`${new Date().toISOString()}\``,
     `- 执行模式: \`${useMinuteExec ? '含真实分钟级分片 (TWAP)' : '纯日线开盘撮合 (快速)'}\``,
-    `- R15 现行 live \`v10.3\` 基准对照:`,
-    `  - \`ENS_sq_base_iv120\`: 1262 \`40.93%/-14.14%/Sh2.08/Cal2.90/Y26:19.79%/TO3273%\` | E800 \`37.24%/-17.10%/Sh1.90/Cal2.18/Y26:11.72%\``,
-    `  - \`SA_sq_b03_m35k\`: 1262 \`44.64%/-16.89%/Sh2.18/Cal2.64/Y26:26.55%/TO3302%/Fee2.09%/MinH2194\` | E800 \`41.58%/-14.59%/Sh2.05/Cal2.85/Y26:17.03%\``,
+    `- 对照基准: \`full_pool\` = 现行 \`v10.3\`（含全部 58 只防御 ETF），仅精简同质防御 ETF，股票池与参数 100% 保持不变。`,
     '',
-    `## 1. 四档理论组合 \`iv120\` 与跨档混合对比`,
-    '| 集成ID | 分组 | 1262年化 | 1262回撤 | Sh | Cal | 26年 | 成员均换手 | **E800年化** | **E800回撤** | **Sh** | **Cal** | **26年** |',
-    '| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+    `## 1. 四组理论组合 \`iv120\` 对比（含剔除 2026 年化 \`ex26\`）`,
+    '| 集成ID | 分组 | 1262年化 | ex26 | 1262回撤 | Sh | Cal | 26年 | 成员均换手 | **E800年化** | **ex26** | **E800回撤** | **Sh** | **Cal** | **26年** |',
+    '| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
     ...ensResults.map((r) => {
       const c = r.combined!, e = r.extra800!;
-      return `| \`${r.id}\` | ${r.pack} | ${pct(c.cagr)} | -${pct(c.maxDrawdown)} | ${num(c.sharpe)} | ${num(c.calmar)} | ${pct(c.y2026)} | ${pct(c.avgAnnualTurnover)} | ${pct(e.cagr)} | -${pct(e.maxDrawdown)} | ${num(e.sharpe)} | ${num(e.calmar)} | ${pct(e.y2026)} |`;
+      const cEx = calcEx26Cagr(c.cagr, c.y2026, sharedDates);
+      const eEx = calcEx26Cagr(e.cagr, e.y2026, sharedDates);
+      return `| \`${r.id}\` | ${r.pack} | ${pct(c.cagr)} | ${pct(cEx)} | -${pct(c.maxDrawdown)} | ${num(c.sharpe)} | ${num(c.calmar)} | ${pct(c.y2026)} | ${pct(c.avgAnnualTurnover)} | ${pct(e.cagr)} | ${pct(eEx)} | -${pct(e.maxDrawdown)} | ${num(e.sharpe)} | ${num(e.calmar)} | ${pct(e.y2026)} |`;
     }),
     '',
-    `## 2. \`SA_slow_mid_b03_m35k\` 与 \`SA_sticky_bg_b03_m35k\` 换手四桶与 Top 12 成交标的 (1262)`,
+    `## 2. 四组单账户 \`b03_m35k\` 换手四桶与 Top 12 成交标的 (1262)`,
     ...xrayRows,
-    `## 3. 单账户 ¥10万 / ¥100万 全部配置对比（含 +5bps 滑点压力测试）`,
-    '| 配置ID | 1262 (年化/DD) | Sh | Cal | 26年 | **E800 (年化/DD)** | **Sh** | **Cal** | **26年** | 单边换手 | 年费拖 | ¥5低消 | 股微调换手 | ETF微调换手 |',
-    '| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+    `## 3. 单账户 ¥10万 / ¥100万 全部配置对比（含 +5bps 滑点与 \`ex26\`）`,
+    '| 配置ID | 1262 (年化/DD) | ex26 | Sh | Cal | 26年 | **E800 (年化/DD)** | **ex26** | **Sh** | **Cal** | **26年** | 总换手 | 年费拖 | ¥5低消 | ETF全进出 | ETF微调 |',
+    '| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
     ...saResults.map((r) => {
       const c = r.combined!, e = r.extra800!, dc = r.combinedExec!;
-      return `| \`${r.id}\` | ${pct(c.cagr)}/-${pct(c.maxDrawdown)} | ${num(c.sharpe)} | ${num(c.calmar)} | ${pct(c.y2026)} | ${pct(e.cagr)}/-${pct(e.maxDrawdown)} | ${num(e.sharpe)} | ${num(e.calmar)} | ${pct(e.y2026)} | ${pct(dc.annualTurnover)} | ${pct(dc.feeDragPct)} | ${dc.minFeeHits} | ${pct(dc.buckets.stkResize.annTurnover)} | ${pct(dc.buckets.etfResize.annTurnover)} |`;
+      const cEx = calcEx26Cagr(c.cagr, c.y2026, sharedDates);
+      const eEx = calcEx26Cagr(e.cagr, e.y2026, sharedDates);
+      return `| \`${r.id}\` | ${pct(c.cagr)}/-${pct(c.maxDrawdown)} | ${pct(cEx)} | ${num(c.sharpe)} | ${num(c.calmar)} | ${pct(c.y2026)} | ${pct(e.cagr)}/-${pct(e.maxDrawdown)} | ${pct(eEx)} | ${num(e.sharpe)} | ${num(e.calmar)} | ${pct(e.y2026)} | ${pct(dc.annualTurnover)} | ${pct(dc.feeDragPct)} | ${dc.minFeeHits} | ${pct(dc.buckets.etfFull.annTurnover)} | ${pct(dc.buckets.etfResize.annTurnover)} |`;
     }),
   ];
 
@@ -1414,8 +1471,8 @@ async function runMergeMode() {
       )
       .join('\n');
     await sendDingTalkSummary(
-      'V10 第 16 轮报告已生成',
-      `### V10 第 16 轮（收官终审）：slow_etf 高原与债/金粘性加分\n\n**双池最低 Calmar Top 5:**\n${top5}`
+      'V10 第 17 轮报告已生成',
+      `### V10 第 17 轮：同质债/货/金 ETF 池去重 A/B 对照\n\n**双池最低 Calmar Top 5:**\n${top5}`
     );
   }
 }
