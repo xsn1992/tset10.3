@@ -17,6 +17,10 @@ on:
         description: 'Commit REPORT.md & CSV to the isolated audit-results branch for permanent viewing'
         type: boolean
         default: true
+      fetch_pit_fundamentals:
+        description: 'Fetch Fuyao PIT fundamentals artifact (only needed for PIT rounds)'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -71,11 +75,13 @@ jobs:
           retention-days: 90
 
       - name: Fetch Fuyao true filing-date PIT fundamentals
+        if: ${{ inputs.fetch_pit_fundamentals }}
         env:
           HITHINK_FINANCE_API_KEY: ${{ secrets.HITHINK_FINANCE_API_KEY }}
         run: npx tsx scripts/fetchFuyaoPitFundamentals.ts --out=audit-data/fuyao_pit_fundamentals.json.gz
 
       - name: Upload PIT fundamentals artifact
+        if: ${{ inputs.fetch_pit_fundamentals }}
         uses: actions/upload-artifact@v4
         with:
           name: pit-fundamentals-data
@@ -124,6 +130,7 @@ jobs:
             --clobber || echo "Using repo baseline datasets."
 
       - name: Download PIT fundamentals artifact
+        if: ${{ inputs.fetch_pit_fundamentals }}
         uses: actions/download-artifact@v4
         with:
           name: pit-fundamentals-data
