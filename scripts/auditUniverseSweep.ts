@@ -14,7 +14,7 @@ import {
   computeCausalInvVolSleeveWeights,
   evalCoreSimulationMetrics,
   quantizeMergedTargetBasket,
-} from '../src/quant/__tmp_r18_be';
+} from '../src/quant/backtestEngine';
 import { EquityPoint } from '../src/quant/types';
 
 type Mode = 'audit' | 'sweep' | 'merge';
