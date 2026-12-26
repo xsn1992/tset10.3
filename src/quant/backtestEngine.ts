@@ -3760,6 +3760,10 @@ function computeV4StockSignal(
       if (useV6 && v6p.stockChinextBonus > 0 && (item.board === 'CHINEXT' || item.board === 'STAR')) {
         score += smallCapLead ? v6p.stockChinextBonus : v6p.stockChinextBonus * 0.4;
       }
+      const pitHook = (globalThis as { __AV10_PIT_SCORE_ADJ__?: (id: string, dateStr: string) => number }).__AV10_PIT_SCORE_ADJ__;
+      if (pitHook) {
+        score += pitHook(item.id, marketDs.dates[safeIdx]);
+      }
       scored.push({ ...item, score });
       stockFactorScores[item.id] = {
         mom_sharpe: z0[k],

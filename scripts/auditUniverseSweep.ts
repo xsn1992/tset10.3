@@ -14,11 +14,11 @@ import {
   computeCausalInvVolSleeveWeights,
   evalCoreSimulationMetrics,
   quantizeMergedTargetBasket,
-} from '../src/quant/backtestEngine';
+} from '../src/quant/__tmp_r18_be';
 import { EquityPoint } from '../src/quant/types';
 
 type Mode = 'audit' | 'sweep' | 'merge';
-type PackKey = 'full_pool' | 'dedup_wide' | 'dedup_core' | 'dedup_ultra';
+type PackKey = 'pit_base' | 'pit_ocf_mild' | 'pit_anti_yoy' | 'pit_combo_veto';
 
 interface BucketStat {
   trades: number;
@@ -1109,6 +1109,113 @@ function calcEx26Cagr(cagr: number, y26: number, dates: string[]): number {
   return Math.pow(preMult, 1 / tPre) - 1;
 }
 
+
+// ==================== ROUND 18: TRUE PIT FUNDAMENTAL SCORER ====================
+interface PitAnnualRec {
+  fy: number;
+  effDate: string;
+  periodEnd: string;
+  rev: number | null;
+  cost: number | null;
+  opProfit: number | null;
+  netProfit: number | null;
+  equity: number | null;
+  assets: number | null;
+  debt: number | null;
+  cash: number | null;
+  ar: number | null;
+  ocf: number | null;
+  capex: number | null;
+}
+
+interface PitDayStats {
+  ocfMean: number; ocfStd: number;
+  yoyMean: number; yoyStd: number;
+  byCode: Map<string, { ocfAssets: number | null; profYoy: number | null; trapBoth: boolean }>;
+}
+
+let cachedPitByCode: Record<string, PitAnnualRec[]> | null = null;
+const pitDayCache = new Map<string, PitDayStats>();
+let pitHookCalls = 0;
+let pitHookNonZero = 0;
+
+function normalizeBareCode(raw: string): string {
+  return raw.trim().replace(/^(sh|sz|bj)/i, '').replace(/\.(SH|SZ|BJ)$/i, '');
+}
+
+function loadPitData(): Record<string, PitAnnualRec[]> {
+  if (cachedPitByCode) return cachedPitByCode;
+  const p = path.resolve(process.cwd(), 'audit-data/fuyao_pit_fundamentals.json.gz');
+  if (!fs.existsSync(p)) {
+    throw new Error(`Missing PIT fundamentals dataset at ${p}`);
+  }
+  const raw = JSON.parse(zlib.gunzipSync(fs.readFileSync(p)).toString('utf8')) as { byCode: Record<string, PitAnnualRec[]> };
+  const norm: Record<string, PitAnnualRec[]> = {};
+  for (const [k, v] of Object.entries(raw.byCode)) {
+    norm[normalizeBareCode(k)] = v;
+  }
+  cachedPitByCode = norm;
+  return cachedPitByCode;
+}
+
+function getPitDayStats(dateStr: string): PitDayStats {
+  const hit = pitDayCache.get(dateStr);
+  if (hit) return hit;
+  const data = loadPitData();
+  const byCode = new Map<string, { ocfAssets: number | null; profYoy: number | null; trapBoth: boolean }>();
+  const ocfVals: number[] = [];
+  const yoyVals: number[] = [];
+  for (const [code, arr] of Object.entries(data)) {
+    let cur: PitAnnualRec | null = null;
+    let prev: PitAnnualRec | null = null;
+    for (let i = 0; i < arr.length; i++) {
+      if (arr[i].effDate <= dateStr) { prev = cur; cur = arr[i]; }
+      else break;
+    }
+    if (!cur || !cur.assets || cur.assets <= 0) continue;
+    const ocfAssets = cur.ocf !== null ? Math.max(-0.5, Math.min(0.5, cur.ocf / cur.assets)) : null;
+    const profYoy = prev && prev.netProfit !== null && Math.abs(prev.netProfit) > 1e6 && cur.netProfit !== null
+      ? Math.max(-2, Math.min(5, (cur.netProfit - prev.netProfit) / Math.abs(prev.netProfit)))
+      : null;
+    const trapBoth = (cur.netProfit ?? 0) < 0 && (cur.ocf ?? 0) < 0;
+    byCode.set(code, { ocfAssets, profYoy, trapBoth });
+    if (ocfAssets !== null) ocfVals.push(ocfAssets);
+    if (profYoy !== null) yoyVals.push(profYoy);
+  }
+  const calc = (xs: number[]) => {
+    if (xs.length < 20) return { m: 0, s: 1 };
+    const m = xs.reduce((a, b) => a + b, 0) / xs.length;
+    const v = xs.reduce((a, b) => a + (b - m) * (b - m), 0) / xs.length;
+    return { m, s: Math.max(1e-6, Math.sqrt(v)) };
+  };
+  const os = calc(ocfVals);
+  const ys = calc(yoyVals);
+  const out: PitDayStats = { ocfMean: os.m, ocfStd: os.s, yoyMean: ys.m, yoyStd: ys.s, byCode };
+  if (pitDayCache.size > 4000) pitDayCache.clear();
+  pitDayCache.set(dateStr, out);
+  return out;
+}
+
+function makePitHook(pack: PackKey): ((id: string, dateStr: string) => number) | undefined {
+  if (pack === 'pit_base') return undefined;
+  return (id: string, dateStr: string) => {
+    if (!dateStr) return 0;
+    pitHookCalls++;
+    const code = normalizeBareCode(id);
+    const st = getPitDayStats(dateStr);
+    const rec = st.byCode.get(code);
+    if (!rec) return 0;
+    const zOcf = rec.ocfAssets !== null ? Math.max(-3, Math.min(3, (rec.ocfAssets - st.ocfMean) / st.ocfStd)) : 0;
+    const zYoy = rec.profYoy !== null ? Math.max(-3, Math.min(3, (rec.profYoy - st.yoyMean) / st.yoyStd)) : 0;
+    let adj = 0;
+    if (pack === 'pit_ocf_mild') adj = 0.25 * zOcf;
+    else if (pack === 'pit_anti_yoy') adj = -0.25 * zYoy;
+    else if (pack === 'pit_combo_veto') adj = 0.20 * zOcf - 0.20 * zYoy - (rec.trapBoth ? 0.50 : 0);
+    if (adj !== 0) pitHookNonZero++;
+    return adj;
+  };
+}
+
 async function runSweepMode() {
   fs.mkdirSync(OUT_DIR, { recursive: true });
   const shard = Number(getArg('shard', '0'));
@@ -1120,128 +1227,57 @@ async function runSweepMode() {
   if (!sds) throw new Error('Missing stock dataset');
   const extraSds = sliceStockDataset(sds, BASE_SPLIT_COUNT, sds.stocks.length);
 
-  console.log(`[Shard ${shard}/${shards}] Round 17: Defensive ETF pool deduplication A/B (live v10.3 params, useMinuteExec=${useMinuteExec})`);
+  console.log(`[Shard ${shard}/${shards}] Round 18: True PIT Fundamental Quality A/B (report_date_ms+1, live v10.3 params, useMinuteExec=${useMinuteExec})`);
 
   let out: { results: CandidateResult[]; sharedDates: string[] } = { results: [], sharedDates: [] };
 
-  const buildSaChecks = (p: PackKey, label: string, collectTopTickers = false): SingleAcctOpts[] => [
-    {
-      id: `SA_${p}_b03_m35k`,
-      pack: p,
-      description: `${label} | stk=3%, etf=3%, min=¥3.5k`,
-      principalRmb: 100_000,
-      stkDriftBand: 0.03,
-      etfDriftBand: 0.03,
-      stkMinTradeRmb: 3500,
-      collectTopTickers,
-    },
-    {
-      id: `SA_${p}_b03_m35k_slip5`,
-      pack: p,
-      description: `${label} | +5bps压力测试`,
-      principalRmb: 100_000,
-      stkDriftBand: 0.03,
-      etfDriftBand: 0.03,
-      stkMinTradeRmb: 3500,
-      slippageBps: 5,
-    },
-    {
-      id: `SA_${p}_b03_m35k_1m`,
-      pack: p,
-      description: `${label} | ¥100万对照`,
-      principalRmb: 1_000_000,
-      stkDriftBand: 0.03,
-      etfDriftBand: 0.03,
-      stkMinTradeRmb: 3500,
-    },
-    {
-      id: `SA_${p}_b02`,
-      pack: p,
-      description: `${label} | stk=2%, etf=2%, min=0`,
-      principalRmb: 100_000,
-      stkDriftBand: 0.02,
-      etfDriftBand: 0.02,
-      stkMinTradeRmb: 0,
-    },
+  const buildSaChecks = (p: PackKey, label: string, collectTopTickers = false): SingleAccountOptions[] => [
+    { id: `SA_${p}_b03_m35k`, pack: p, description: `${label} | stk=3%, etf=3%, min=¥3.5k`, principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, collectTopTickers },
+    { id: `SA_${p}_b03_m35k_slip5`, pack: p, description: `${label} | +5bps压力测试`, principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, slippageBps: 5 },
+    { id: `SA_${p}_b03_m35k_1m`, pack: p, description: `${label} | ¥100万对照`, principalRmb: 1_000_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500 },
+    { id: `SA_${p}_b02`, pack: p, description: `${label} | stk=2%, etf=2%, min=0`, principalRmb: 100_000, stkDriftBand: 0.02, etfDriftBand: 0.02, stkMinTradeRmb: 0 },
   ];
 
   const liveOverride: Partial<V6TuningParams> = { strictLotExecMode: 0 };
-
-  if (shard === 0) {
-    const p: PackKey = 'full_pool';
-    out = runPack(
-      p,
-      'FULL_POOL (58 defensive ETFs, LIVE v10.3)',
-      ds,
-      sds,
-      extraSds,
-      useMinuteExec,
-      liveOverride,
-      buildSaChecks(p, '全量ETF池(现行v10.3)', true)
-    );
-  } else if (shard === 1) {
-    const p: PackKey = 'dedup_wide';
-    const keep = new Set([
-      'sh518880', // 黄金ETF华安
-      'sh511880', // 银华日利ETF (anchor)
-      'sh511360', // 短融ETF海富通
-      'sh511010', // 国债ETF国泰 5Y (anchor)
-      'sh511260', // 十年国债ETF国泰 10Y
-      'sh511090', // 30年国债ETF鹏扬 30Y
-      'sh511220', // 城投债ETF海富通
-    ]);
-    const filt = filterDefensiveEtfs(ds, keep);
-    console.log(`  [${p}] ETFs=${filt.keptTotal} (keptDef=${filt.keptDef}, droppedDef=${filt.droppedDef})`);
-    out = runPack(
-      p,
-      'DEDUP_WIDE (58->7: 1金/2货短/3国债/1城投)',
-      filt.dataset,
-      sds,
-      extraSds,
-      useMinuteExec,
-      liveOverride,
-      buildSaChecks(p, '精简7只防御ETF', true)
-    );
-  } else if (shard === 2) {
-    const p: PackKey = 'dedup_core';
-    const keep = new Set([
-      'sh518880', // 黄金ETF华安
-      'sh511880', // 银华日利ETF (anchor)
-      'sh511010', // 国债ETF国泰 5Y (anchor)
-      'sh511260', // 十年国债ETF国泰 10Y
-      'sh511090', // 30年国债ETF鹏扬 30Y
-    ]);
-    const filt = filterDefensiveEtfs(ds, keep);
-    console.log(`  [${p}] ETFs=${filt.keptTotal} (keptDef=${filt.keptDef}, droppedDef=${filt.droppedDef})`);
-    out = runPack(
-      p,
-      'DEDUP_CORE (58->5: 1金/1货/3国债)',
-      filt.dataset,
-      sds,
-      extraSds,
-      useMinuteExec,
-      liveOverride,
-      buildSaChecks(p, '精简5只防御ETF', true)
-    );
-  } else if (shard === 3) {
-    const p: PackKey = 'dedup_ultra';
-    const keep = new Set([
-      'sh518880', // 黄金ETF华安
-      'sh511880', // 银华日利ETF (anchor)
-      'sh511010', // 国债ETF国泰 5Y (anchor)
-    ]);
-    const filt = filterDefensiveEtfs(ds, keep);
-    console.log(`  [${p}] ETFs=${filt.keptTotal} (keptDef=${filt.keptDef}, droppedDef=${filt.droppedDef})`);
-    out = runPack(
-      p,
-      'DEDUP_ULTRA (58->3: 1金/1货/1国债)',
-      filt.dataset,
-      sds,
-      extraSds,
-      useMinuteExec,
-      liveOverride,
-      buildSaChecks(p, '极简3只防御ETF', true)
-    );
+  const pitPacks: Array<{ pack: PackKey; desc: string; label: string }> = [
+    { pack: 'pit_base', desc: 'PIT_BASE (frozen live v10.3, pure price/vol)', label: '现行v10.3纯量价基准' },
+    { pack: 'pit_ocf_mild', desc: 'PIT_OCF_MILD (+0.25*z(OCF/Assets))', label: '经营现金流质量温和加权' },
+    { pack: 'pit_anti_yoy', desc: 'PIT_ANTI_YOY (-0.25*z(ProfitYoY))', label: '反向盈利增速防拥挤' },
+    { pack: 'pit_combo_veto', desc: 'PIT_COMBO_VETO (+0.20*zOCF -0.20*zYoY -0.50*trap)', label: '现金流+防拥挤+双负排雷' },
+  ];
+  const cfgShard = pitPacks[shard] ?? pitPacks[0];
+  const hook = makePitHook(cfgShard.pack);
+  (globalThis as { __AV10_PIT_SCORE_ADJ__?: (id: string, dateStr: string) => number }).__AV10_PIT_SCORE_ADJ__ = hook;
+  if (hook) {
+    const pitMap = loadPitData();
+    const matched = sds.stocks.filter((x) => Boolean(pitMap[normalizeBareCode(x.id)])).length;
+    const dayCheck = getPitDayStats('2024-05-06');
+    const sampleHit = sds.stocks.filter((x) => dayCheck.byCode.has(normalizeBareCode(x.id))).length;
+    console.log(`  [PIT] Loaded ${Object.keys(pitMap).length} stocks, matched ${matched}/${sds.stocks.length} (${(matched / sds.stocks.length * 100).toFixed(1)}%), 2024-05-06 active=${sampleHit}, ocfMean=${dayCheck.ocfMean.toFixed(4)}/std=${dayCheck.ocfStd.toFixed(4)}, yoyMean=${dayCheck.yoyMean.toFixed(4)}/std=${dayCheck.yoyStd.toFixed(4)}`);
+    if (matched < 900 || sampleHit < 700) {
+      throw new Error(`PIT key alignment/coverage failure: matched=${matched}, sampleHit=${sampleHit}`);
+    }
+    const prevCalls = pitHookCalls, prevNz = pitHookNonZero;
+    const probeVal = hook(sds.stocks[0].id, '2024-05-06');
+    pitHookCalls = prevCalls; pitHookNonZero = prevNz;
+    console.log(`  [PIT] Probe ${sds.stocks[0].id} @ 2024-05-06 -> adj=${probeVal.toFixed(4)}`);
+  }
+  out = runPack(
+    cfgShard.pack,
+    cfgShard.desc,
+    ds,
+    sds,
+    extraSds,
+    useMinuteExec,
+    liveOverride,
+    buildSaChecks(cfgShard.pack, cfgShard.label, true)
+  );
+  delete (globalThis as { __AV10_PIT_SCORE_ADJ__?: (id: string, dateStr: string) => number }).__AV10_PIT_SCORE_ADJ__;
+  if (hook) {
+    console.log(`  [PIT] Shard finished: hookCalls=${pitHookCalls}, hookNonZero=${pitHookNonZero} (${pitHookCalls > 0 ? (pitHookNonZero / pitHookCalls * 100).toFixed(1) : '0.0'}%)`);
+    if (pitHookNonZero === 0) {
+      throw new Error(`PIT hook never produced a non-zero score adjustment for ${cfgShard.pack}!`);
+    }
   }
 
   fs.writeFileSync(
@@ -1325,10 +1361,10 @@ async function runMergeMode() {
 
   const ult8Ids = V10_ULT8_SLEEVES.map((s) => s.id);
   const packs: Array<{ pack: PackKey; desc: string }> = [
-    { pack: 'full_pool', desc: '全量ETF池 (58只防御ETF, 现行v10.3对照)' },
-    { pack: 'dedup_wide', desc: '精简7只 (518880/511880/511360/511010/511260/511090/511220)' },
-    { pack: 'dedup_core', desc: '精简5只 (518880/511880/511010/511260/511090)' },
-    { pack: 'dedup_ultra', desc: '极简3只 (518880/511880/511010)' },
+    { pack: 'pit_base', desc: '现行v10.3纯量价基准 (无基本面)' },
+    { pack: 'pit_ocf_mild', desc: 'PIT经营现金流/总资产 (+0.25z)' },
+    { pack: 'pit_anti_yoy', desc: 'PIT利润增速反转防拥挤 (-0.25z)' },
+    { pack: 'pit_combo_veto', desc: 'PIT现金流+防拥挤+双负排雷 (-0.50)' },
   ];
 
   const ensResults: CandidateResult[] = [];
@@ -1362,10 +1398,10 @@ async function runMergeMode() {
     buildBlend(`ENS_${p.pack}_iv120`, p.pack, p.desc, memberIds);
   }
   buildBlend(
-    'ENS_dedup_blend',
+    'ENS_pit_blend',
     'blend',
-    '24核精简池集成 (dedup_wide+core+ultra)',
-    (['dedup_wide', 'dedup_core', 'dedup_ultra'] as PackKey[]).flatMap((pk) =>
+    '24核PIT基本面集成 (ocf+anti_yoy+combo)',
+    (['pit_ocf_mild', 'pit_anti_yoy', 'pit_combo_veto'] as PackKey[]).flatMap((pk) =>
       ult8Ids.map((id) => `${pk}_${id}`)
     )
   );
@@ -1396,10 +1432,10 @@ async function runMergeMode() {
   });
   fs.writeFileSync(path.join(OUT_DIR, 'sweep_results.csv'), [csvHeader, ...csvRows].join('\n'), 'utf8');
 
-  const fullSa = byId.get('SA_full_pool_b03_m35k');
-  const wideSa = byId.get('SA_dedup_wide_b03_m35k');
-  const coreSa = byId.get('SA_dedup_core_b03_m35k');
-  const ultraSa = byId.get('SA_dedup_ultra_b03_m35k');
+  const fullSa = byId.get('SA_pit_base_b03_m35k');
+  const wideSa = byId.get('SA_pit_ocf_mild_b03_m35k');
+  const coreSa = byId.get('SA_pit_anti_yoy_b03_m35k');
+  const ultraSa = byId.get('SA_pit_combo_veto_b03_m35k');
 
   const xrayRows = [fullSa, wideSa, coreSa, ultraSa]
     .filter((x): x is CandidateResult => Boolean(x?.combinedExec))
@@ -1433,10 +1469,10 @@ async function runMergeMode() {
     });
 
   const mdLines = [
-    `# AV10 第 17 轮：同质债/货/金 ETF 池去重 A/B 对照（严格零调参）`,
+    `# AV10 第 18 轮：Fuyao 10年真实披露日 PIT 基本面质量因子 A/B 对照`,
     `- 生成时间: \`${new Date().toISOString()}\``,
     `- 执行模式: \`${useMinuteExec ? '含真实分钟级分片 (TWAP)' : '纯日线开盘撮合 (快速)'}\``,
-    `- 对照基准: \`full_pool\` = 现行 \`v10.3\`（含全部 58 只防御 ETF），仅精简同质防御 ETF，股票池与参数 100% 保持不变。`,
+    `- 对照基准: \`pit_base\` = 现行 \`v10.3\`（纯量价）；其余 3 组仅叠加严格零前视 \`report_date_ms + 1天\` 的同花顺官方年报因子（1,259/1,262 只全覆盖，2014–2025）。`,
     '',
     `## 1. 四组理论组合 \`iv120\` 对比（含剔除 2026 年化 \`ex26\`）`,
     '| 集成ID | 分组 | 1262年化 | ex26 | 1262回撤 | Sh | Cal | 26年 | 成员均换手 | **E800年化** | **ex26** | **E800回撤** | **Sh** | **Cal** | **26年** |',
@@ -1478,8 +1514,8 @@ async function runMergeMode() {
       )
       .join('\n');
     await sendDingTalkSummary(
-      'V10 第 17 轮报告已生成',
-      `### V10 第 17 轮：同质债/货/金 ETF 池去重 A/B 对照\n\n**双池最低 Calmar Top 5:**\n${top5}`
+      'V10 第 18 轮报告已生成',
+      `### V10 第 18 轮：Fuyao PIT 基本面质量 A/B 对照\n\n**双池最低 Calmar Top 5:**\n${top5}`
     );
   }
 }

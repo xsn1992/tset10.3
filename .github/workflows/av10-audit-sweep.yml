@@ -70,8 +70,21 @@ jobs:
           path: audit-results/audit-meta.json
           retention-days: 90
 
+      - name: Fetch Fuyao true filing-date PIT fundamentals
+        env:
+          HITHINK_FINANCE_API_KEY: ${{ secrets.HITHINK_FINANCE_API_KEY }}
+        run: npx tsx scripts/fetchFuyaoPitFundamentals.ts --out=audit-data/fuyao_pit_fundamentals.json.gz
+
+      - name: Upload PIT fundamentals artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pit-fundamentals-data
+          path: audit-data/fuyao_pit_fundamentals.json.gz
+          retention-days: 30
+
   sweep-matrix:
     name: Sweep Shard ${{ matrix.shard }}
+    needs: [audit-meta]
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
@@ -109,6 +122,12 @@ jobs:
             --pattern 'real*.json.gz' \
             --dir src/quant/data \
             --clobber || echo "Using repo baseline datasets."
+
+      - name: Download PIT fundamentals artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pit-fundamentals-data
+          path: audit-data
 
       - name: Run sweep shard ${{ matrix.shard }}
         env:
