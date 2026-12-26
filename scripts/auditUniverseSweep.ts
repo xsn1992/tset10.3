@@ -18,7 +18,7 @@ import {
 import { EquityPoint } from '../src/quant/types';
 
 type Mode = 'audit' | 'sweep' | 'merge';
-type PackKey = 'pit_base' | 'pit_ocf_mild' | 'pit_anti_yoy' | 'pit_combo_veto';
+type PackKey = 'tail_base' | 'tail_trap_both' | 'tail_ocf_bot15' | 'tail_trap_or_ocf10';
 
 interface BucketStat {
   trades: number;
@@ -1110,7 +1110,7 @@ function calcEx26Cagr(cagr: number, y26: number, dates: string[]): number {
 }
 
 
-// ==================== ROUND 18: TRUE PIT FUNDAMENTAL SCORER ====================
+// ==================== ROUND 19: PURE TAIL ASYMMETRIC PIT VETO SCORER ====================
 interface PitAnnualRec {
   fy: number;
   effDate: string;
@@ -1128,10 +1128,22 @@ interface PitAnnualRec {
   capex: number | null;
 }
 
+interface PitTailRec {
+  trapBoth: boolean;
+  ocfBot15: boolean;
+  ocfBot10: boolean;
+  highAccrualPaperProfit: boolean;
+  ocfAssets: number | null;
+}
+
 interface PitDayStats {
-  ocfMean: number; ocfStd: number;
-  yoyMean: number; yoyStd: number;
-  byCode: Map<string, { ocfAssets: number | null; profYoy: number | null; trapBoth: boolean }>;
+  ocfP10: number;
+  ocfP15: number;
+  trapBothCount: number;
+  ocfBot15Count: number;
+  comboCount: number;
+  activeCount: number;
+  byCode: Map<string, PitTailRec>;
 }
 
 let cachedPitByCode: Record<string, PitAnnualRec[]> | null = null;
@@ -1162,42 +1174,69 @@ function getPitDayStats(dateStr: string): PitDayStats {
   const hit = pitDayCache.get(dateStr);
   if (hit) return hit;
   const data = loadPitData();
-  const byCode = new Map<string, { ocfAssets: number | null; profYoy: number | null; trapBoth: boolean }>();
+  const staged: Array<{ code: string; trapBoth: boolean; ocfAssets: number | null; highAccrualPaperProfit: boolean }> = [];
   const ocfVals: number[] = [];
-  const yoyVals: number[] = [];
   for (const [code, arr] of Object.entries(data)) {
     let cur: PitAnnualRec | null = null;
-    let prev: PitAnnualRec | null = null;
     for (let i = 0; i < arr.length; i++) {
-      if (arr[i].effDate <= dateStr) { prev = cur; cur = arr[i]; }
+      if (arr[i].effDate <= dateStr) cur = arr[i];
       else break;
     }
     if (!cur || !cur.assets || cur.assets <= 0) continue;
     const ocfAssets = cur.ocf !== null ? Math.max(-0.5, Math.min(0.5, cur.ocf / cur.assets)) : null;
-    const profYoy = prev && prev.netProfit !== null && Math.abs(prev.netProfit) > 1e6 && cur.netProfit !== null
-      ? Math.max(-2, Math.min(5, (cur.netProfit - prev.netProfit) / Math.abs(prev.netProfit)))
-      : null;
-    const trapBoth = (cur.netProfit ?? 0) < 0 && (cur.ocf ?? 0) < 0;
-    byCode.set(code, { ocfAssets, profYoy, trapBoth });
+    const trapBoth = cur.netProfit !== null && cur.ocf !== null && cur.netProfit < 0 && cur.ocf < 0;
+    const highAccrualPaperProfit =
+      cur.netProfit !== null &&
+      cur.ocf !== null &&
+      cur.netProfit > 0 &&
+      cur.ocf < 0 &&
+      (cur.netProfit - cur.ocf) / cur.assets > 0.10;
+    staged.push({ code, trapBoth, ocfAssets, highAccrualPaperProfit });
     if (ocfAssets !== null) ocfVals.push(ocfAssets);
-    if (profYoy !== null) yoyVals.push(profYoy);
   }
-  const calc = (xs: number[]) => {
-    if (xs.length < 20) return { m: 0, s: 1 };
-    const m = xs.reduce((a, b) => a + b, 0) / xs.length;
-    const v = xs.reduce((a, b) => a + (b - m) * (b - m), 0) / xs.length;
-    return { m, s: Math.max(1e-6, Math.sqrt(v)) };
+  ocfVals.sort((a, b) => a - b);
+  const quantile = (sorted: number[], q: number) => {
+    if (sorted.length < 20) return -999;
+    const idx = Math.max(0, Math.min(sorted.length - 1, Math.floor(sorted.length * q)));
+    return sorted[idx];
   };
-  const os = calc(ocfVals);
-  const ys = calc(yoyVals);
-  const out: PitDayStats = { ocfMean: os.m, ocfStd: os.s, yoyMean: ys.m, yoyStd: ys.s, byCode };
+  const ocfP10 = quantile(ocfVals, 0.10);
+  const ocfP15 = quantile(ocfVals, 0.15);
+  const byCode = new Map<string, PitTailRec>();
+  let trapBothCount = 0;
+  let ocfBot15Count = 0;
+  let comboCount = 0;
+  for (const r of staged) {
+    const ocfBot15 = r.ocfAssets !== null && r.ocfAssets <= ocfP15;
+    const ocfBot10 = r.ocfAssets !== null && r.ocfAssets <= ocfP10;
+    const isCombo = r.trapBoth || ocfBot10 || r.highAccrualPaperProfit;
+    if (r.trapBoth) trapBothCount++;
+    if (ocfBot15) ocfBot15Count++;
+    if (isCombo) comboCount++;
+    byCode.set(r.code, {
+      trapBoth: r.trapBoth,
+      ocfBot15,
+      ocfBot10,
+      highAccrualPaperProfit: r.highAccrualPaperProfit,
+      ocfAssets: r.ocfAssets,
+    });
+  }
+  const out: PitDayStats = {
+    ocfP10,
+    ocfP15,
+    trapBothCount,
+    ocfBot15Count,
+    comboCount,
+    activeCount: staged.length,
+    byCode,
+  };
   if (pitDayCache.size > 4000) pitDayCache.clear();
   pitDayCache.set(dateStr, out);
   return out;
 }
 
 function makePitHook(pack: PackKey): ((id: string, dateStr: string) => number) | undefined {
-  if (pack === 'pit_base') return undefined;
+  if (pack === 'tail_base') return undefined;
   return (id: string, dateStr: string) => {
     if (!dateStr) return 0;
     pitHookCalls++;
@@ -1205,12 +1244,14 @@ function makePitHook(pack: PackKey): ((id: string, dateStr: string) => number) |
     const st = getPitDayStats(dateStr);
     const rec = st.byCode.get(code);
     if (!rec) return 0;
-    const zOcf = rec.ocfAssets !== null ? Math.max(-3, Math.min(3, (rec.ocfAssets - st.ocfMean) / st.ocfStd)) : 0;
-    const zYoy = rec.profYoy !== null ? Math.max(-3, Math.min(3, (rec.profYoy - st.yoyMean) / st.yoyStd)) : 0;
     let adj = 0;
-    if (pack === 'pit_ocf_mild') adj = 0.25 * zOcf;
-    else if (pack === 'pit_anti_yoy') adj = -0.25 * zYoy;
-    else if (pack === 'pit_combo_veto') adj = 0.20 * zOcf - 0.20 * zYoy - (rec.trapBoth ? 0.50 : 0);
+    if (pack === 'tail_trap_both') {
+      if (rec.trapBoth) adj = -0.50;
+    } else if (pack === 'tail_ocf_bot15') {
+      if (rec.ocfBot15) adj = -0.35;
+    } else if (pack === 'tail_trap_or_ocf10') {
+      if (rec.trapBoth || rec.ocfBot10 || rec.highAccrualPaperProfit) adj = -0.50;
+    }
     if (adj !== 0) pitHookNonZero++;
     return adj;
   };
@@ -1227,7 +1268,7 @@ async function runSweepMode() {
   if (!sds) throw new Error('Missing stock dataset');
   const extraSds = sliceStockDataset(sds, BASE_SPLIT_COUNT, sds.stocks.length);
 
-  console.log(`[Shard ${shard}/${shards}] Round 18: True PIT Fundamental Quality A/B (report_date_ms+1, live v10.3 params, useMinuteExec=${useMinuteExec})`);
+  console.log(`[Shard ${shard}/${shards}] Round 19: Pure Tail Asymmetric PIT Veto A/B (report_date_ms+1, zero head distortion, useMinuteExec=${useMinuteExec})`);
 
   let out: { results: CandidateResult[]; sharedDates: string[] } = { results: [], sharedDates: [] };
 
@@ -1240,10 +1281,10 @@ async function runSweepMode() {
 
   const liveOverride: Partial<V6TuningParams> = { strictLotExecMode: 0 };
   const pitPacks: Array<{ pack: PackKey; desc: string; label: string }> = [
-    { pack: 'pit_base', desc: 'PIT_BASE (frozen live v10.3, pure price/vol)', label: '现行v10.3纯量价基准' },
-    { pack: 'pit_ocf_mild', desc: 'PIT_OCF_MILD (+0.25*z(OCF/Assets))', label: '经营现金流质量温和加权' },
-    { pack: 'pit_anti_yoy', desc: 'PIT_ANTI_YOY (-0.25*z(ProfitYoY))', label: '反向盈利增速防拥挤' },
-    { pack: 'pit_combo_veto', desc: 'PIT_COMBO_VETO (+0.20*zOCF -0.20*zYoY -0.50*trap)', label: '现金流+防拥挤+双负排雷' },
+    { pack: 'tail_base', desc: 'TAIL_BASE (frozen live v10.3, pure price/vol)', label: '现行v10.3纯量价基准' },
+    { pack: 'tail_trap_both', desc: 'TAIL_TRAP_BOTH (netProfit<0 & ocf<0 -> -0.50)', label: '双负排雷(-0.50)' },
+    { pack: 'tail_ocf_bot15', desc: 'TAIL_OCF_BOT15 (OCF/Assets<=P15 -> -0.35)', label: '现金流末15%轻罚(-0.35)' },
+    { pack: 'tail_trap_or_ocf10', desc: 'TAIL_COMBO_VETO (trap|OCF<=P10|accrual>10% -> -0.50)', label: '三类地雷联合排雷(-0.50)' },
   ];
   const cfgShard = pitPacks[shard] ?? pitPacks[0];
   const hook = makePitHook(cfgShard.pack);
@@ -1253,7 +1294,7 @@ async function runSweepMode() {
     const matched = sds.stocks.filter((x) => Boolean(pitMap[normalizeBareCode(x.id)])).length;
     const dayCheck = getPitDayStats('2024-05-06');
     const sampleHit = sds.stocks.filter((x) => dayCheck.byCode.has(normalizeBareCode(x.id))).length;
-    console.log(`  [PIT] Loaded ${Object.keys(pitMap).length} stocks, matched ${matched}/${sds.stocks.length} (${(matched / sds.stocks.length * 100).toFixed(1)}%), 2024-05-06 active=${sampleHit}, ocfMean=${dayCheck.ocfMean.toFixed(4)}/std=${dayCheck.ocfStd.toFixed(4)}, yoyMean=${dayCheck.yoyMean.toFixed(4)}/std=${dayCheck.yoyStd.toFixed(4)}`);
+    console.log(`  [PIT] Loaded ${Object.keys(pitMap).length} stocks, matched ${matched}/${sds.stocks.length} (${(matched / sds.stocks.length * 100).toFixed(1)}%), 2024-05-06 active=${sampleHit}, ocfP10=${dayCheck.ocfP10.toFixed(4)}, ocfP15=${dayCheck.ocfP15.toFixed(4)}, trapBoth=${dayCheck.trapBothCount}/${dayCheck.activeCount} (${(dayCheck.trapBothCount/Math.max(1,dayCheck.activeCount)*100).toFixed(1)}%), bot15=${dayCheck.ocfBot15Count}, combo=${dayCheck.comboCount} (${(dayCheck.comboCount/Math.max(1,dayCheck.activeCount)*100).toFixed(1)}%)`);
     if (matched < 900 || sampleHit < 700) {
       throw new Error(`PIT key alignment/coverage failure: matched=${matched}, sampleHit=${sampleHit}`);
     }
@@ -1361,10 +1402,10 @@ async function runMergeMode() {
 
   const ult8Ids = V10_ULT8_SLEEVES.map((s) => s.id);
   const packs: Array<{ pack: PackKey; desc: string }> = [
-    { pack: 'pit_base', desc: '现行v10.3纯量价基准 (无基本面)' },
-    { pack: 'pit_ocf_mild', desc: 'PIT经营现金流/总资产 (+0.25z)' },
-    { pack: 'pit_anti_yoy', desc: 'PIT利润增速反转防拥挤 (-0.25z)' },
-    { pack: 'pit_combo_veto', desc: 'PIT现金流+防拥挤+双负排雷 (-0.50)' },
+    { pack: 'tail_base', desc: '现行v10.3纯量价基准 (无排雷)' },
+    { pack: 'tail_trap_both', desc: '仅双负排雷 (净利<0&现金流<0: -0.50)' },
+    { pack: 'tail_ocf_bot15', desc: '仅OCF/Assets末15%轻罚 (-0.35)' },
+    { pack: 'tail_trap_or_ocf10', desc: '联合排雷 (双负|末10%|高应计假利润: -0.50)' },
   ];
 
   const ensResults: CandidateResult[] = [];
@@ -1398,10 +1439,10 @@ async function runMergeMode() {
     buildBlend(`ENS_${p.pack}_iv120`, p.pack, p.desc, memberIds);
   }
   buildBlend(
-    'ENS_pit_blend',
+    'ENS_tail_blend',
     'blend',
-    '24核PIT基本面集成 (ocf+anti_yoy+combo)',
-    (['pit_ocf_mild', 'pit_anti_yoy', 'pit_combo_veto'] as PackKey[]).flatMap((pk) =>
+    '24核纯尾部排雷集成 (trap+bot15+combo)',
+    (['tail_trap_both', 'tail_ocf_bot15', 'tail_trap_or_ocf10'] as PackKey[]).flatMap((pk) =>
       ult8Ids.map((id) => `${pk}_${id}`)
     )
   );
@@ -1432,10 +1473,10 @@ async function runMergeMode() {
   });
   fs.writeFileSync(path.join(OUT_DIR, 'sweep_results.csv'), [csvHeader, ...csvRows].join('\n'), 'utf8');
 
-  const fullSa = byId.get('SA_pit_base_b03_m35k');
-  const wideSa = byId.get('SA_pit_ocf_mild_b03_m35k');
-  const coreSa = byId.get('SA_pit_anti_yoy_b03_m35k');
-  const ultraSa = byId.get('SA_pit_combo_veto_b03_m35k');
+  const fullSa = byId.get('SA_tail_base_b03_m35k');
+  const wideSa = byId.get('SA_tail_trap_both_b03_m35k');
+  const coreSa = byId.get('SA_tail_ocf_bot15_b03_m35k');
+  const ultraSa = byId.get('SA_tail_trap_or_ocf10_b03_m35k');
 
   const xrayRows = [fullSa, wideSa, coreSa, ultraSa]
     .filter((x): x is CandidateResult => Boolean(x?.combinedExec))
@@ -1469,10 +1510,10 @@ async function runMergeMode() {
     });
 
   const mdLines = [
-    `# AV10 第 18 轮：Fuyao 10年真实披露日 PIT 基本面质量因子 A/B 对照`,
+    `# AV10 第 19 轮：Fuyao PIT 纯尾部非对称排雷 A/B 对照（零头部排序干扰）`,
     `- 生成时间: \`${new Date().toISOString()}\``,
     `- 执行模式: \`${useMinuteExec ? '含真实分钟级分片 (TWAP)' : '纯日线开盘撮合 (快速)'}\``,
-    `- 对照基准: \`pit_base\` = 现行 \`v10.3\`（纯量价）；其余 3 组仅叠加严格零前视 \`report_date_ms + 1天\` 的同花顺官方年报因子（1,259/1,262 只全覆盖，2014–2025）。`,
+    `- 对照基准: \`tail_base\` = 现行 \`v10.3\`（纯量价）；其余 3 组仅叠加严格零前视 \`report_date_ms + 1天\` 的同花顺官方年报因子（1,259/1,262 只全覆盖，2014–2025）。`,
     '',
     `## 1. 四组理论组合 \`iv120\` 对比（含剔除 2026 年化 \`ex26\`）`,
     '| 集成ID | 分组 | 1262年化 | ex26 | 1262回撤 | Sh | Cal | 26年 | 成员均换手 | **E800年化** | **ex26** | **E800回撤** | **Sh** | **Cal** | **26年** |',
@@ -1514,8 +1555,8 @@ async function runMergeMode() {
       )
       .join('\n');
     await sendDingTalkSummary(
-      'V10 第 18 轮报告已生成',
-      `### V10 第 18 轮：Fuyao PIT 基本面质量 A/B 对照\n\n**双池最低 Calmar Top 5:**\n${top5}`
+      'V10 第 19 轮报告已生成',
+      `### V10 第 19 轮：Fuyao PIT 纯尾部排雷 A/B 对照\n\n**双池最低 Calmar Top 5:**\n${top5}`
     );
   }
 }
