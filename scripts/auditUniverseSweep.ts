@@ -18,7 +18,7 @@ import {
 import { EquityPoint } from '../src/quant/types';
 
 type Mode = 'audit' | 'sweep' | 'merge';
-type PackKey = 'exec_base' | 'exec_turnover' | 'exec_gap_guard' | 'exec_fee_park';
+type PackKey = 'h_base' | 'h_all' | 'h_trim' | 'h_combo';
 
 interface BucketStat {
   trades: number;
@@ -56,6 +56,7 @@ interface ExecDiag {
   stkMinTradeRmb: number;
   freezeStkResize: boolean;
   parkEtfUsed?: string;
+  holdSkips?: number;
   buckets: {
     stkFull: BucketStat;
     stkResize: BucketStat;
@@ -155,6 +156,8 @@ interface SingleAccountOptions {
   noMin5?: boolean;
   /** Minimum holding bars before allowing stock SELL/REDUCE (prevents T+1 whipsaw churn). */
   stkMinHoldBars?: number;
+  /** If true, stkMinHoldBars only blocks partial REDUCE trims, allowing full SELL risk exits immediately. */
+  stkHoldTrimOnly?: boolean;
 }
 
 const OUT_DIR = path.resolve(process.cwd(), 'audit-results');
@@ -652,10 +655,13 @@ function simulateSingleAccountMerged(
       const isFullExit = prevQty >= lotSize && targetQty < lotSize;
 
       if (isStk && targetQty < prevQty && (opts.stkMinHoldBars ?? 0) > 0) {
-        const entryI = heldEntryBar[id] ?? -999;
-        if (i - entryI < (opts.stkMinHoldBars ?? 0)) {
-          holdSkippedSells++;
-          continue;
+        const shouldBlock = opts.stkHoldTrimOnly ? !isFullExit : true;
+        if (shouldBlock) {
+          const entryI = heldEntryBar[id] ?? -999;
+          if (i - entryI < (opts.stkMinHoldBars ?? 0)) {
+            holdSkippedSells++;
+            continue;
+          }
         }
       }
       if (isStk && targetQty > prevQty && (opts.maxBuyGapPct ?? 0) > 0) {
@@ -871,6 +877,7 @@ function simulateSingleAccountMerged(
       stkMinTradeRmb: opts.stkMinTradeRmb,
       freezeStkResize: Boolean(opts.freezeStkResize),
       parkEtfUsed: parkEtfSet.size > 0 ? [...parkEtfSet].join('/') : undefined,
+      holdSkips: holdSkippedSells,
       buckets: { stkFull, stkResize, etfFull, etfResize },
       topTickers,
     },
@@ -1151,58 +1158,66 @@ async function runSweepMode() {
   if (!sds) throw new Error('Missing stock dataset');
   const extraSds = sliceStockDataset(sds, BASE_SPLIT_COUNT, sds.stocks.length);
 
-  console.log(`[Shard ${shard}/${shards}] Round 20: Stock Execution / Turnover / Anti-Slippage A/B (pure v10.3, useMinuteExec=${useMinuteExec})`);
+  console.log(`[Shard ${shard}/${shards}] Round 21: stkMinHoldBars 2/3/4 Plateau & Trim-Only vs All-Sell Validation (0/5/10bps, useMinuteExec=${useMinuteExec})`);
 
   const liveOverride: Partial<V6TuningParams> = { strictLotExecMode: 0 };
+  const baseSa = { principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500 };
+
   const shardConfigs: Array<{ pack: PackKey; desc: string; sa: SingleAccountOptions[] }> = [
     {
-      pack: 'exec_base',
-      desc: 'EXEC_BASE (live v10.3 b03_m35k baseline)',
+      pack: 'h_base',
+      desc: 'H_BASE (hold=0 baseline & nom5_c085)',
       sa: [
-        { id: 'SA_exec_base_s0', pack: 'exec_base', description: '现行基准 b03/¥3.5k | 0bps', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, slippageBps: 0, collectTopTickers: true },
-        { id: 'SA_exec_base_s5', pack: 'exec_base', description: '现行基准 b03/¥3.5k | +5bps', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, slippageBps: 5 },
-        { id: 'SA_exec_base_s10', pack: 'exec_base', description: '现行基准 b03/¥3.5k | +10bps', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, slippageBps: 10 },
-        { id: 'SA_exec_base_1m_s0', pack: 'exec_base', description: '现行基准 ¥100万 | 0bps', principalRmb: 1_000_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, slippageBps: 0 },
-        { id: 'SA_exec_base_1m_s5', pack: 'exec_base', description: '现行基准 ¥100万 | +5bps', principalRmb: 1_000_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, slippageBps: 5 },
-        { id: 'SA_exec_base_b02_s0', pack: 'exec_base', description: '紧带对照 b02/min0 | 0bps', principalRmb: 100_000, stkDriftBand: 0.02, etfDriftBand: 0.02, stkMinTradeRmb: 0, slippageBps: 0 },
+        { id: 'SA_h_base_s0', pack: 'h_base', description: '基准 hold=0 | 0bps', ...baseSa, slippageBps: 0, collectTopTickers: true },
+        { id: 'SA_h_base_s5', pack: 'h_base', description: '基准 hold=0 | +5bps', ...baseSa, slippageBps: 5 },
+        { id: 'SA_h_base_s10', pack: 'h_base', description: '基准 hold=0 | +10bps', ...baseSa, slippageBps: 10 },
+        { id: 'SA_h_nom5_s0', pack: 'h_base', description: '免五万0.85 hold=0 | 0bps', ...baseSa, stkCommRate: 0.000085, noMin5: true, slippageBps: 0 },
+        { id: 'SA_h_nom5_s5', pack: 'h_base', description: '免五万0.85 hold=0 | +5bps', ...baseSa, stkCommRate: 0.000085, noMin5: true, slippageBps: 5 },
+        { id: 'SA_h_nom5_s10', pack: 'h_base', description: '免五万0.85 hold=0 | +10bps', ...baseSa, stkCommRate: 0.000085, noMin5: true, slippageBps: 10 },
       ],
     },
     {
-      pack: 'exec_turnover',
-      desc: 'EXEC_TURNOVER (freeze stock resize & wider band)',
-      sa: [
-        { id: 'SA_exec_no_resize_s0', pack: 'exec_turnover', description: '冻结股票微调 (仅全进全出) | 0bps', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, freezeStkResize: true, slippageBps: 0, collectTopTickers: true },
-        { id: 'SA_exec_no_resize_s5', pack: 'exec_turnover', description: '冻结股票微调 | +5bps', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, freezeStkResize: true, slippageBps: 5 },
-        { id: 'SA_exec_no_resize_s10', pack: 'exec_turnover', description: '冻结股票微调 | +10bps', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, freezeStkResize: true, slippageBps: 10 },
-        { id: 'SA_exec_band6_m6k_s0', pack: 'exec_turnover', description: '股票宽带 6%/¥6k | 0bps', principalRmb: 100_000, stkDriftBand: 0.06, etfDriftBand: 0.03, stkMinTradeRmb: 6000, slippageBps: 0 },
-        { id: 'SA_exec_band6_m6k_s5', pack: 'exec_turnover', description: '股票宽带 6%/¥6k | +5bps', principalRmb: 100_000, stkDriftBand: 0.06, etfDriftBand: 0.03, stkMinTradeRmb: 6000, slippageBps: 5 },
-        { id: 'SA_exec_band5_m10k_s5', pack: 'exec_turnover', description: '股票门槛 ¥10k/5% | +5bps', principalRmb: 100_000, stkDriftBand: 0.05, etfDriftBand: 0.03, stkMinTradeRmb: 10000, slippageBps: 5 },
-      ],
+      pack: 'h_all',
+      desc: 'H_ALL (block SELL+REDUCE for 2/3/4 bars)',
+      sa: [2, 3, 4].flatMap((h) => [0, 5, 10].map((sl) => ({
+        id: `SA_h_all${h}_s${sl}`,
+        pack: 'h_all' as PackKey,
+        description: `全拦卖出+减仓 hold=${h}日 | ${sl}bps`,
+        ...baseSa,
+        stkMinHoldBars: h,
+        stkHoldTrimOnly: false,
+        slippageBps: sl,
+        collectTopTickers: h === 2 && sl === 0,
+      }))),
     },
     {
-      pack: 'exec_gap_guard',
-      desc: 'EXEC_GAP_GUARD (causal 09:25 open gap limit)',
-      sa: [
-        { id: 'SA_exec_gap35_s0', pack: 'exec_gap_guard', description: '高开>3.5%跳过追买 | 0bps', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, maxBuyGapPct: 0.035, slippageBps: 0, collectTopTickers: true },
-        { id: 'SA_exec_gap35_s5', pack: 'exec_gap_guard', description: '高开>3.5%跳过追买 | +5bps', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, maxBuyGapPct: 0.035, slippageBps: 5 },
-        { id: 'SA_exec_gap25_s0', pack: 'exec_gap_guard', description: '高开>2.5%跳过追买 | 0bps', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, maxBuyGapPct: 0.025, slippageBps: 0 },
-        { id: 'SA_exec_gap25_s5', pack: 'exec_gap_guard', description: '高开>2.5%跳过追买 | +5bps', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, maxBuyGapPct: 0.025, slippageBps: 5 },
-        { id: 'SA_exec_nr_gap35_s0', pack: 'exec_gap_guard', description: '冻结微调+高开>3.5%过滤 | 0bps', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, freezeStkResize: true, maxBuyGapPct: 0.035, slippageBps: 0 },
-        { id: 'SA_exec_nr_gap35_s5', pack: 'exec_gap_guard', description: '冻结微调+高开>3.5%过滤 | +5bps', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, freezeStkResize: true, maxBuyGapPct: 0.035, slippageBps: 5 },
-      ],
+      pack: 'h_trim',
+      desc: 'H_TRIM (block REDUCE only, allow full SELL exits)',
+      sa: [2, 3, 4].flatMap((h) => [0, 5, 10].map((sl) => ({
+        id: `SA_h_trim${h}_s${sl}`,
+        pack: 'h_trim' as PackKey,
+        description: `仅拦减仓(保留全清风控) hold=${h}日 | ${sl}bps`,
+        ...baseSa,
+        stkMinHoldBars: h,
+        stkHoldTrimOnly: true,
+        slippageBps: sl,
+        collectTopTickers: h === 2 && sl === 0,
+      }))),
     },
     {
-      pack: 'exec_fee_park',
-      desc: 'EXEC_FEE_PARK (no-min5 broker, bond park, minHold2, combo)',
+      pack: 'h_combo',
+      desc: 'H_COMBO (hold2/3 + nom5, 1M capital, b02, hold5)',
       sa: [
-        { id: 'SA_exec_park_bond_s0', pack: 'exec_fee_park', description: '闲置资金停泊国债ETF | 0bps', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, parkMode: 'bond', slippageBps: 0 },
-        { id: 'SA_exec_park_bond_s5', pack: 'exec_fee_park', description: '闲置资金停泊国债ETF | +5bps', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, parkMode: 'bond', slippageBps: 5 },
-        { id: 'SA_exec_nom5_c085_s0', pack: 'exec_fee_park', description: '万0.85免五券商 | 0bps', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, stkCommRate: 0.000085, noMin5: true, slippageBps: 0 },
-        { id: 'SA_exec_nom5_c085_s5', pack: 'exec_fee_park', description: '万0.85免五券商 | +5bps', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, stkCommRate: 0.000085, noMin5: true, slippageBps: 5 },
-        { id: 'SA_exec_hold2_s5', pack: 'exec_fee_park', description: '股票最短持有2日防洗盘 | +5bps', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, stkMinHoldBars: 2, slippageBps: 5 },
-        { id: 'SA_exec_combo_s0', pack: 'exec_fee_park', description: '冻结微调+免五万0.85+国债停泊 | 0bps', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, freezeStkResize: true, stkCommRate: 0.000085, noMin5: true, parkMode: 'bond', slippageBps: 0, collectTopTickers: true },
-        { id: 'SA_exec_combo_s5', pack: 'exec_fee_park', description: '冻结微调+免五万0.85+国债停泊 | +5bps', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, freezeStkResize: true, stkCommRate: 0.000085, noMin5: true, parkMode: 'bond', slippageBps: 5 },
-        { id: 'SA_exec_combo_s10', pack: 'exec_fee_park', description: '冻结微调+免五万0.85+国债停泊 | +10bps', principalRmb: 100_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, freezeStkResize: true, stkCommRate: 0.000085, noMin5: true, parkMode: 'bond', slippageBps: 10 },
+        { id: 'SA_h_all2_nom5_s0', pack: 'h_combo', description: 'hold=2全拦+免五万0.85 | 0bps', ...baseSa, stkMinHoldBars: 2, stkCommRate: 0.000085, noMin5: true, slippageBps: 0 },
+        { id: 'SA_h_all2_nom5_s5', pack: 'h_combo', description: 'hold=2全拦+免五万0.85 | +5bps', ...baseSa, stkMinHoldBars: 2, stkCommRate: 0.000085, noMin5: true, slippageBps: 5 },
+        { id: 'SA_h_all2_nom5_s10', pack: 'h_combo', description: 'hold=2全拦+免五万0.85 | +10bps', ...baseSa, stkMinHoldBars: 2, stkCommRate: 0.000085, noMin5: true, slippageBps: 10 },
+        { id: 'SA_h_all3_nom5_s0', pack: 'h_combo', description: 'hold=3全拦+免五万0.85 | 0bps', ...baseSa, stkMinHoldBars: 3, stkCommRate: 0.000085, noMin5: true, slippageBps: 0 },
+        { id: 'SA_h_all3_nom5_s5', pack: 'h_combo', description: 'hold=3全拦+免五万0.85 | +5bps', ...baseSa, stkMinHoldBars: 3, stkCommRate: 0.000085, noMin5: true, slippageBps: 5 },
+        { id: 'SA_h_all3_nom5_s10', pack: 'h_combo', description: 'hold=3全拦+免五万0.85 | +10bps', ...baseSa, stkMinHoldBars: 3, stkCommRate: 0.000085, noMin5: true, slippageBps: 10 },
+        { id: 'SA_h_all2_1m_s0', pack: 'h_combo', description: 'hold=2全拦 ¥100万 | 0bps', principalRmb: 1_000_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, stkMinHoldBars: 2, slippageBps: 0 },
+        { id: 'SA_h_all2_1m_s5', pack: 'h_combo', description: 'hold=2全拦 ¥100万 | +5bps', principalRmb: 1_000_000, stkDriftBand: 0.03, etfDriftBand: 0.03, stkMinTradeRmb: 3500, stkMinHoldBars: 2, slippageBps: 5 },
+        { id: 'SA_h_all2_b02_s5', pack: 'h_combo', description: 'hold=2全拦 b02/min0 | +5bps', principalRmb: 100_000, stkDriftBand: 0.02, etfDriftBand: 0.02, stkMinTradeRmb: 0, stkMinHoldBars: 2, slippageBps: 5 },
+        { id: 'SA_h_all5_s5', pack: 'h_combo', description: 'hold=5全拦(边界测试) | +5bps', ...baseSa, stkMinHoldBars: 5, slippageBps: 5 },
       ],
     },
   ];
@@ -1219,9 +1234,7 @@ async function runSweepMode() {
     cfgShard.sa
   );
 
-  // Only keep sleeve outputs from shard 0 so merge produces clean single baseline ENS_exec_base_iv120
   const filteredResults = shard === 0 ? out.results : out.results.filter((r) => r.group === 'single_acct');
-
   fs.writeFileSync(
     path.join(OUT_DIR, `shard-${shard}.json`),
     JSON.stringify(
@@ -1303,7 +1316,7 @@ async function runMergeMode() {
 
   const ult8Ids = V10_ULT8_SLEEVES.map((s) => s.id);
   const packs: Array<{ pack: PackKey; desc: string }> = [
-    { pack: 'exec_base', desc: '现行v10.3纯量价基准 (8核iv120)' },
+    { pack: 'h_base', desc: '现行v10.3纯量价基准 (8核iv120)' },
   ];
 
   const ensResults: CandidateResult[] = [];
@@ -1362,10 +1375,10 @@ async function runMergeMode() {
   });
   fs.writeFileSync(path.join(OUT_DIR, 'sweep_results.csv'), [csvHeader, ...csvRows].join('\n'), 'utf8');
 
-  const fullSa = byId.get('SA_exec_base_s0');
-  const wideSa = byId.get('SA_exec_no_resize_s0');
-  const coreSa = byId.get('SA_exec_gap35_s0');
-  const ultraSa = byId.get('SA_exec_combo_s0');
+  const fullSa = byId.get('SA_h_base_s0');
+  const wideSa = byId.get('SA_h_all2_s0');
+  const coreSa = byId.get('SA_h_trim2_s0');
+  const ultraSa = byId.get('SA_h_all2_nom5_s0');
 
   const xrayRows = [fullSa, wideSa, coreSa, ultraSa]
     .filter((x): x is CandidateResult => Boolean(x?.combinedExec))
@@ -1399,10 +1412,10 @@ async function runMergeMode() {
     });
 
   const mdLines = [
-    `# AV10 第 20 轮：股票侧换手压缩 / 开盘防滑点 / 免五低佣 / 国债停泊 执行层 A/B 对照`,
+    `# AV10 第 21 轮：股票最短持有期 hold=2/3/4/5 稳健平台验证（全拦 vs 仅拦减仓，0/5/10bps）`,
     `- 生成时间: \`${new Date().toISOString()}\``,
     `- 执行模式: \`${useMinuteExec ? '含真实分钟级分片 (TWAP)' : '纯日线开盘撮合 (快速)'}\``,
-    `- 对照基准: \`exec_base\` = 现行 \`v10.3\`（纯量价）；其余 3 组仅叠加严格零前视 \`report_date_ms + 1天\` 的同花顺官方年报因子（1,259/1,262 只全覆盖，2014–2025）。`,
+    `- 对照基准: \`h_base\` = 现行 \`v10.3\`（纯量价）；其余 3 组仅叠加严格零前视 \`report_date_ms + 1天\` 的同花顺官方年报因子（1,259/1,262 只全覆盖，2014–2025）。`,
     '',
     `## 1. 四组理论组合 \`iv120\` 对比（含剔除 2026 年化 \`ex26\`）`,
     '| 集成ID | 分组 | 1262年化 | ex26 | 1262回撤 | Sh | Cal | 26年 | 成员均换手 | **E800年化** | **ex26** | **E800回撤** | **Sh** | **Cal** | **26年** |',
@@ -1444,8 +1457,8 @@ async function runMergeMode() {
       )
       .join('\n');
     await sendDingTalkSummary(
-      'V10 第 20 轮执行层报告已生成',
-      `### V10 第 20 轮：股票侧降换手 / 防滑点 / 免五 / 停泊 A/B 对照\n\n**双池最低 Calmar Top 5:**\n${top5}`
+      'V10 第 21 轮 hold=2/3/4 稳健性报告已生成',
+      `### V10 第 21 轮：股票最短持有期 hold=2/3/4 平台验证\n\n**双池最低 Calmar Top 5:**\n${top5}`
     );
   }
 }
