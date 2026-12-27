@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   simulateMergedSingleAccount,
   V10_ENSEMBLE_STK_MIN_HOLD_BARS,
+  V10_ENSEMBLE_BOND_CASH_ETF_MIN_HOLD_BARS,
+  BOND_CASH_ETF_SECTORS,
   type MergedSingleAccountTradeEvent,
 } from './backtestEngine';
 import {
@@ -405,3 +407,68 @@ test('upsertArchiveFromBacktest uses compounded equity formula consistently on l
   assert.equal(snaps[2].equityRmb, 115_500);
   assert.equal(snaps[2].cumReturnPct, 15.5);
 });
+
+test('V10_ENSEMBLE_BOND_CASH_ETF_MIN_HOLD_BARS locks bond/cash ETFs for 3 bars while gold & equity ETFs stay free', () => {
+  assert.equal(V10_ENSEMBLE_BOND_CASH_ETF_MIN_HOLD_BARS, 3);
+  assert.ok(BOND_CASH_ETF_SECTORS.has('现金/短融货基'));
+  assert.ok(BOND_CASH_ETF_SECTORS.has('利率/信用债券'));
+  assert.ok(!BOND_CASH_ETF_SECTORS.has('黄金/贵金属避险'));
+
+  const etfSectorById: Record<string, string> = {
+    'etf:511010': '利率/信用债券',
+    'etf:518880': '黄金/贵金属避险',
+    'etf:510300': '沪深300宽基',
+  };
+  const isEtfHoldLockedId = (id: string) => BOND_CASH_ETF_SECTORS.has(etfSectorById[id] ?? '');
+
+  // Buy bond ETF, gold ETF, and equity ETF on bar 1.
+  // Try SELL/REDUCE all on bar 2 (i-entry=1 < 3) and bond ETF again on bar 3 (i-entry=2 < 3),
+  // then sell bond ETF on bar 4 (i-entry=3 >= 3 -> ALLOWED).
+  const events: MergedSingleAccountTradeEvent[] = [];
+  const res = simulateMergedSingleAccount({
+    dates: ['2026-01-05', '2026-01-06', '2026-01-07', '2026-01-08', '2026-01-09'],
+    targetWeightsByBar: [
+      {},
+      { 'etf:511010': 0.4, 'etf:518880': 0.3, 'etf:510300': 0.2 },
+      { 'etf:511010': 0.1, 'etf:518880': 0.0, 'etf:510300': 0.0 }, // bar 2: bond REDUCE blocked; gold & equity SELL allowed
+      { 'etf:511010': 0.0, 'etf:518880': 0.0, 'etf:510300': 0.0 }, // bar 3: bond SELL blocked
+      { 'etf:511010': 0.0, 'etf:518880': 0.0, 'etf:510300': 0.0 }, // bar 4: bond SELL allowed
+    ],
+    principalRmb: 100_000,
+    principalMode: 'compounded',
+    stkMinHoldBars: V10_ENSEMBLE_STK_MIN_HOLD_BARS,
+    etfMinHoldBars: V10_ENSEMBLE_BOND_CASH_ETF_MIN_HOLD_BARS,
+    isEtfHoldLockedId,
+    etfDriftBand: 0.01,
+    etfMinTradeRmb: 0,
+    isStockId: (id) => id.startsWith('stk:'),
+    isTradable: () => true,
+    getOpenPx: makePriceMap({
+      'etf:511010': [100, 100, 100, 100, 100],
+      'etf:518880': [5, 5, 5, 5, 5],
+      'etf:510300': [4, 4, 4, 4, 4],
+    }),
+    getClosePx: makePriceMap({
+      'etf:511010': [100, 100, 100, 100, 100],
+      'etf:518880': [5, 5, 5, 5, 5],
+      'etf:510300': [4, 4, 4, 4, 4],
+    }),
+    onTrade: (ev) => events.push(ev),
+  });
+
+  assert.equal(res.etfHoldSkips, 2);
+  assert.equal(res.holdSkips, 0);
+  assert.deepEqual(
+    events.map((e) => [e.barIdx, e.id, e.side]),
+    [
+      [1, 'etf:511010', 'BUY'],
+      [1, 'etf:518880', 'BUY'],
+      [1, 'etf:510300', 'BUY'],
+      [2, 'etf:518880', 'SELL'],
+      [2, 'etf:510300', 'SELL'],
+      [4, 'etf:511010', 'SELL'],
+    ]
+  );
+  assert.equal(Object.keys(res.heldShares).length, 0);
+});
+

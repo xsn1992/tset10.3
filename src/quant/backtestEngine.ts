@@ -7529,6 +7529,8 @@ export function quantizeMergedTargetBasket(params: {
 }
 
 export const V10_ENSEMBLE_STK_MIN_HOLD_BARS = 2;
+export const V10_ENSEMBLE_BOND_CASH_ETF_MIN_HOLD_BARS = 3;
+export const BOND_CASH_ETF_SECTORS = new Set(['现金/短融货基', '利率/信用债券']);
 
 export interface MergedSingleAccountTradeEvent {
   barIdx: number;
@@ -7560,6 +7562,8 @@ export interface MergedSingleAccountOptions {
   minWeight?: number;
   lotSize?: number;
   stkMinHoldBars?: number;
+  etfMinHoldBars?: number;
+  isEtfHoldLockedId?: (id: string) => boolean;
   stkDriftBand?: number;
   etfDriftBand?: number;
   stkMinTradeRmb?: number;
@@ -7599,6 +7603,7 @@ export interface MergedSingleAccountResult {
   entryDate: Record<string, string>;
   entryBarIdx: Record<string, number>;
   holdSkips: number;
+  etfHoldSkips: number;
   avgTurnover: number;
   totalCostPct: number;
   lastDayAssetMeta: Record<
@@ -7631,6 +7636,8 @@ export function simulateMergedSingleAccount(
     minWeight = 0.005,
     lotSize = 100,
     stkMinHoldBars = 0,
+    etfMinHoldBars = 0,
+    isEtfHoldLockedId,
     stkDriftBand = 0.03,
     etfDriftBand = 0.03,
     stkMinTradeRmb = 3500,
@@ -7684,6 +7691,7 @@ export function simulateMergedSingleAccount(
 
   let peakNav = 1;
   let holdSkips = 0;
+  let etfHoldSkips = 0;
   let turnoverSum = 0;
   let totalCostPct = 0;
   let lastCashWeight = 1;
@@ -7772,10 +7780,14 @@ export function simulateMergedSingleAccount(
 
       if (targetQty < prevQty) {
         if (isSellBlocked?.(id, i)) continue;
-        // Domestic T+1 hard lock; for stocks also enforce stkMinHoldBars across ALL sells & trims
+        // Domestic T+1 hard lock; for stocks enforce stkMinHoldBars; for bond/cash ETFs enforce etfMinHoldBars
         const entIdx = entryBarIdx[id];
         if (isStk && stkMinHoldBars > 0 && entIdx !== undefined && i - entIdx < stkMinHoldBars) {
           holdSkips++;
+          continue;
+        }
+        if (!isStk && etfMinHoldBars > 0 && isEtfHoldLockedId?.(id) && entIdx !== undefined && i - entIdx < etfMinHoldBars) {
+          etfHoldSkips++;
           continue;
         }
         pendingSells.push({ id, prevQty, targetQty, px, prevW, targetW, isFullExit });
@@ -8015,6 +8027,7 @@ export function simulateMergedSingleAccount(
     entryDate,
     entryBarIdx,
     holdSkips,
+    etfHoldSkips,
     avgTurnover: n > 1 ? turnoverSum / (n - 1) : 0,
     totalCostPct,
     lastDayAssetMeta,
@@ -8029,10 +8042,16 @@ function buildBlendedV10Ult8Sim(
   customStockDataset?: RealStockDataset | null
 ) {
   const k = V10_ULT8_SLEEVES.length;
-  const sleeveCfg: BacktestConfig = { ...config, v10Profile: 'growth' };
-  // Round-14/21 architecture: run the 8 sleeves in continuous weight space (strictLotExecMode: 0)
+  // When useMinuteExec is false, keep sleeve simulation slippage-free so simulateMergedSingleAccount
+  // applies config.slippageRate EXACTLY ONCE on real fills (avoids double-counting slippage).
+  const sleeveCfg: BacktestConfig = {
+    ...config,
+    v10Profile: 'growth',
+    ...(config.useMinuteExec ? {} : { slippageRate: 0 }),
+  };
+  // Round-14/21/22 architecture: run the 8 sleeves in continuous weight space (strictLotExecMode: 0)
   // and execute ONCE at the real single-account boundary (¥100k compounding, 100-share lots,
-  // <=10 holdings, zero leverage incl. fees, T-1->T open/TWAP fill, stkMinHoldBars = 2).
+  // <=10 holdings, zero leverage incl. fees, T-1->T open/TWAP fill, stkMinHoldBars=2, bond/cash ETF minHold=3).
   // Compute the identical Core V6 sub-book ONCE and share across all 8 sleeves
   // (all 8 V10_ULT8_SLEEVES differ solely in satellite stock scoring/budget params).
   const resolvedStockForCore =
@@ -8235,11 +8254,17 @@ function buildBlendedV10Ult8Sim(
     const sinaSym = codeToSinaSym(stkMeta ? stkMeta.id : etfMeta!.id);
     return getRealMinuteBar(minDs, sinaSym, dates[i]);
   };
+  const fallbackSlip = Math.max(0, config.slippageRate ?? 0);
+  const isEtfHoldLockedId = (id: string): boolean => {
+    const etfMeta = primarySim.etfMetaById.get(id);
+    return Boolean(etfMeta && BOND_CASH_ETF_SECTORS.has(etfMeta.sector));
+  };
   const getBuyFillPx = (id: string, i: number): number => {
     const op = getOpenPx(id, i);
     const mb = getMinBarFor(id, i);
     if (op > 0 && mb) return op * (1 + mb[MIN_IDX_EARLY935] / 10000);
-    return op;
+    // Apply conservative fallback slippage on ETFs and bars without minute shards (eliminates 0-slippage gap)
+    return op > 0 ? op * (1 + fallbackSlip) : op;
   };
   const getSellFillPx = (id: string, i: number): number => {
     const op = getOpenPx(id, i);
@@ -8249,7 +8274,7 @@ function buildBlendedV10Ult8Sim(
       if (locks & LOCK_MORNING_DOWN) return op * (1 + mb[MIN_IDX_FIRST_SELLABLE] / 10000);
       return op * (1 + mb[MIN_IDX_EARLY935] / 10000);
     }
-    return op;
+    return op > 0 ? op * (1 - fallbackSlip) : op;
   };
   const isBuyBlocked = (id: string, i: number): boolean => {
     const barIdx = barIndices[i];
@@ -8293,6 +8318,8 @@ function buildBlendedV10Ult8Sim(
     minWeight: 0.005,
     lotSize: 100,
     stkMinHoldBars: V10_ENSEMBLE_STK_MIN_HOLD_BARS,
+    etfMinHoldBars: V10_ENSEMBLE_BOND_CASH_ETF_MIN_HOLD_BARS,
+    isEtfHoldLockedId,
     stkDriftBand: 0.03,
     etfDriftBand: 0.03,
     stkMinTradeRmb: 3500,
@@ -8339,6 +8366,8 @@ function buildBlendedV10Ult8Sim(
         minWeight: 0.005,
         lotSize: 100,
         stkMinHoldBars: V10_ENSEMBLE_STK_MIN_HOLD_BARS,
+        etfMinHoldBars: V10_ENSEMBLE_BOND_CASH_ETF_MIN_HOLD_BARS,
+        isEtfHoldLockedId,
         stkDriftBand: 0.03,
         etfDriftBand: 0.03,
         stkMinTradeRmb: 3500,
@@ -8723,7 +8752,8 @@ export function runBacktest(
     sim.heldShares,
     'heldWeights' in sim ? (sim.heldWeights as Record<string, number> | undefined) : undefined,
     sim.entryBarIdx,
-    isV10Ensemble ? V10_ENSEMBLE_STK_MIN_HOLD_BARS : 0
+    isV10Ensemble ? V10_ENSEMBLE_STK_MIN_HOLD_BARS : 0,
+    isV10Ensemble ? V10_ENSEMBLE_BOND_CASH_ETF_MIN_HOLD_BARS : 0
   );
 
   const dailyReview = generateDailyReviewReport(
@@ -8990,7 +9020,8 @@ function generateExecutionOrders(
   heldSharesMap?: Record<string, number>,
   overridePrevWeights?: Record<string, number>,
   entryBarIdxMap?: Record<string, number>,
-  stkMinHoldBars = 0
+  stkMinHoldBars = 0,
+  bondCashEtfMinHoldBars = 0
 ): ExecutionOrder[] {
   const useV9PrincipalOrder = Boolean(
     (config.useV10Alpha || config.useV9Alpha) &&
@@ -9030,12 +9061,22 @@ function generateExecutionOrders(
           ? 'SELL'
           : 'HOLD';
     let holdProtected = false;
+    let holdProtectLabel = '';
     if (isStock && action === 'SELL' && stkMinHoldBars > 0) {
       const entBar = entryBarIdxMap?.[id];
       if (entBar !== undefined && endIdx + 1 - entBar < stkMinHoldBars) {
         action = 'HOLD';
         targetWeight = prevWeight;
         holdProtected = true;
+        holdProtectLabel = `[hold=${stkMinHoldBars}保护 · 满${stkMinHoldBars}日可卖] 新开仓保护期暂缓卖出/减仓（黑天鹅公告请人工介入）`;
+      }
+    } else if (!isStock && action === 'SELL' && bondCashEtfMinHoldBars > 0 && BOND_CASH_ETF_SECTORS.has(etfMeta!.sector)) {
+      const entBar = entryBarIdxMap?.[id];
+      if (entBar !== undefined && endIdx + 1 - entBar < bondCashEtfMinHoldBars) {
+        action = 'HOLD';
+        targetWeight = prevWeight;
+        holdProtected = true;
+        holdProtectLabel = `[债/货ETF ${bondCashEtfMinHoldBars}日保护 · 满${bondCashEtfMinHoldBars}日可卖] 防御仓降换手保护期暂缓切换（流动性异常请人工介入）`;
       }
     }
 
@@ -9176,7 +9217,7 @@ function generateExecutionOrders(
     const tTag = isStock ? '[个股T+1]' : metaIsTZero ? '[T+0]' : '[T+1]';
     const isCtaSleeve = !isStock && nextDaySnap?.step3SleeveIds?.includes(id);
     let reason = holdProtected
-      ? `${tTag} [hold=2保护 · 满${stkMinHoldBars}日可卖] 新开仓保护期暂缓卖出/减仓（黑天鹅公告请人工介入）`
+      ? `${tTag} ${holdProtectLabel}`
       : `${tTag} 趋势延续持仓 (次日${isTwapOrder ? '继续持有' : '开盘继续持有'})`;
     if (action === 'BUY') {
       reason = isStock

@@ -1371,8 +1371,8 @@ async function runSweepMode() {
   // End-to-end verification of the REAL production engine (backtestEngine.ts runBacktest) in Shard 0
   if (shard === 0) {
     const prodVariants: Array<{ id: string; desc: string; cfg: typeof STRATEGY_V10_CONFIG }> = [
-      { id: 'PROD_V10_AS_IS', desc: '生产引擎直调 (useMinuteExec=true, ETF/无分钟bar滑点=0)', cfg: { ...STRATEGY_V10_CONFIG, endDate: ds.dates[ds.dates.length - 1] } },
-      { id: 'PROD_V10_DAILY_S5', desc: '生产引擎直调 (useMinuteExec=false, 全标的+5bps滑点)', cfg: { ...STRATEGY_V10_CONFIG, endDate: ds.dates[ds.dates.length - 1], useMinuteExec: false, slippageRate: 0.0005 } },
+      { id: 'PROD_V10_AS_IS', desc: '生产引擎直调 (Option A: useMinuteExec=true, ETF/无分钟bar补fallback滑点, 债/货ETF锁仓3日)', cfg: { ...STRATEGY_V10_CONFIG, endDate: ds.dates[ds.dates.length - 1] } },
+      { id: 'PROD_V10_DAILY_S5', desc: '生产引擎直调 (Option A: useMinuteExec=false, 全标的+5bps单次计提, 债/货ETF锁仓3日)', cfg: { ...STRATEGY_V10_CONFIG, endDate: ds.dates[ds.dates.length - 1], useMinuteExec: false, slippageRate: 0.0005 } },
     ];
     for (const pv of prodVariants) {
       const t0 = Date.now();
@@ -1380,7 +1380,7 @@ async function runSweepMode() {
       const dates = res.series.map((p) => p.date);
       const navs = res.series.map((p) => p.strategyNav);
       const m = evalNavMetrics(dates, navs, ds.tradingDaysPerYear);
-      m.avgAnnualTurnover = res.avgTurnover;
+      m.avgAnnualTurnover = res.avgTurnover * ds.tradingDaysPerYear;
       m.totalCostPct = res.totalCostPct;
       m.elapsedSec = Number(((Date.now() - t0) / 1000).toFixed(2));
       out.results.push({
@@ -1589,12 +1589,12 @@ async function runMergeMode() {
     `- 真实交易底线: **固定标准佣金 万2.5 + ¥5低消 + 卖出0.05%印花税（无免五）**、100股整手、T+1、涨跌停拒买/拒卖、零杠杆含费、**主排名严禁使用 0bps（仅按 +5bps 主口径 & +10bps 压测排序）**。`,
     '',
     `## 1. 生产引擎端到端直调核验 (\`backtestEngine.ts: runBacktest\`)`,
-    '| 配置ID | 说明 | 1262年化 | ex26 | 1262回撤 | Sh | Cal | 26年 | 年换手 | 总成本% |',
+    '| 配置ID | 说明 | 1262年化 | ex26 | 1262回撤 | Sh | Cal | 26年 | 年换手 | 累计成本% |',
     '| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
     ...prodChecks.map((r) => {
       const c = r.combined!;
       const cEx = calcEx26Cagr(c.cagr, c.y2026, sharedDates);
-      return `| \`${r.id}\` | ${r.description} | ${pct(c.cagr)} | ${pct(cEx)} | -${pct(c.maxDrawdown)} | ${num(c.sharpe)} | ${num(c.calmar)} | ${pct(c.y2026)} | ${pct(c.avgAnnualTurnover)} | ${pct((c.totalCostPct ?? 0) / 100)} |`;
+      return `| \`${r.id}\` | ${r.description} | ${pct(c.cagr)} | ${pct(cEx)} | -${pct(c.maxDrawdown)} | ${num(c.sharpe)} | ${num(c.calmar)} | ${pct(c.y2026)} | ${pct(c.avgAnnualTurnover)} | ${pct(c.totalCostPct)} |`;
     }),
     '',
     `## 2. 主榜：+5bps 真实滑点（按双池最低 Calmar 排序）`,
