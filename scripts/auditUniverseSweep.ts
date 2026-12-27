@@ -289,6 +289,9 @@ function runOne(
     v10Profile: 'growth' as const,
     useMinuteExec,
     useAntiDistressFilter: false,
+    // Keep continuous-weight sleeve simulation slippage-free so the single-account ledger
+    // applies slippageBps (+3/+5/+10bps) EXACTLY ONCE (prevents double-counting STRATEGY_V10_CONFIG.slippageRate).
+    slippageRate: 0,
   };
   const tuning: V6TuningParams = { ...tuningBase, ...override };
   const m = evalCoreSimulationMetrics(cfg, ds, sds, tuning, true);
