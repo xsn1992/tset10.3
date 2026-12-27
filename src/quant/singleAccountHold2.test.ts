@@ -5,8 +5,11 @@ import {
   V10_ENSEMBLE_STK_MIN_HOLD_BARS,
   V10_ENSEMBLE_BOND_CASH_ETF_MIN_HOLD_BARS,
   BOND_CASH_ETF_SECTORS,
+  CHINEXT_20PCT_EFFECTIVE_DATE,
+  getHistoricalLimitPct,
   type MergedSingleAccountTradeEvent,
 } from './backtestEngine';
+import { STRATEGY_V10_CONFIG } from './constants';
 import {
   scaleHeldPositionsForPrincipal,
   scaleOrdersForPrincipal,
@@ -471,4 +474,62 @@ test('V10_ENSEMBLE_BOND_CASH_ETF_MIN_HOLD_BARS locks bond/cash ETFs for 3 bars w
   );
   assert.equal(Object.keys(res.heldShares).length, 0);
 });
+
+test('STRATEGY_V10_CONFIG enforces realistic +5bps fallback slippage and getHistoricalLimitPct matches A-share history', () => {
+  assert.equal(STRATEGY_V10_CONFIG.slippageRate, 0.0005);
+  assert.equal(CHINEXT_20PCT_EFFECTIVE_DATE, '2020-08-24');
+
+  // ST stocks: 5% limit regardless of board/date
+  assert.equal(
+    getHistoricalLimitPct({ barDate: '2025-05-01', isStock: true, board: 'MAIN', name: '*ST示例' }),
+    0.048
+  );
+  assert.equal(
+    getHistoricalLimitPct({ barDate: '2025-05-01', isStock: true, board: 'CHINEXT', name: 'ST示例' }),
+    0.048
+  );
+
+  // ChiNext: 10% before 2020-08-24, 20% on/after 2020-08-24
+  assert.equal(
+    getHistoricalLimitPct({ barDate: '2020-08-21', isStock: true, board: 'CHINEXT', name: '东方财富' }),
+    0.095
+  );
+  assert.equal(
+    getHistoricalLimitPct({ barDate: '2020-08-24', isStock: true, board: 'CHINEXT', name: '东方财富' }),
+    0.195
+  );
+
+  // STAR & Main board
+  assert.equal(
+    getHistoricalLimitPct({ barDate: '2019-07-22', isStock: true, board: 'STAR', name: '科创示例' }),
+    0.195
+  );
+  assert.equal(
+    getHistoricalLimitPct({ barDate: '2025-05-01', isStock: true, board: 'MAIN', name: '平安银行' }),
+    0.095
+  );
+
+  // ETFs: 20% for 科创/创业/双创/北证, 10% otherwise
+  assert.equal(
+    getHistoricalLimitPct({ barDate: '2025-05-01', isStock: false, name: '科创50ETF' }),
+    0.195
+  );
+  assert.equal(
+    getHistoricalLimitPct({ barDate: '2025-05-01', isStock: false, name: '双创50ETF' }),
+    0.195
+  );
+  assert.equal(
+    getHistoricalLimitPct({ barDate: '2025-05-01', isStock: false, name: '创业板ETF' }),
+    0.195
+  );
+  assert.equal(
+    getHistoricalLimitPct({ barDate: '2025-05-01', isStock: false, name: '沪深300ETF' }),
+    0.095
+  );
+  assert.equal(
+    getHistoricalLimitPct({ barDate: '2025-05-01', isStock: false, name: '国债ETF国泰' }),
+    0.095
+  );
+});
+
 

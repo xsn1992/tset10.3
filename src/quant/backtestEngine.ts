@@ -7531,6 +7531,33 @@ export function quantizeMergedTargetBasket(params: {
 export const V10_ENSEMBLE_STK_MIN_HOLD_BARS = 2;
 export const V10_ENSEMBLE_BOND_CASH_ETF_MIN_HOLD_BARS = 3;
 export const BOND_CASH_ETF_SECTORS = new Set(['现金/短融货基', '利率/信用债券']);
+export const CHINEXT_20PCT_EFFECTIVE_DATE = '2020-08-24';
+
+/** Historical A-share daily price-limit guard matching auditUniverseSweep.ts:
+ * - ST stocks: ±5% (0.048 threshold)
+ * - STAR (科创板) & ChiNext on/after 2020-08-24: ±20% (0.195 threshold)
+ * - Main board & pre-2020-08-24 ChiNext: ±10% (0.095 threshold)
+ * - STAR/ChiNext/双创/北证 ETFs: ±20% (0.195); other ETFs: ±10% (0.095)
+ */
+export function getHistoricalLimitPct(params: {
+  barDate: string;
+  isStock: boolean;
+  board?: 'MAIN' | 'CHINEXT' | 'STAR';
+  name?: string;
+}): number {
+  const name = params.name ?? '';
+  if (params.isStock) {
+    if (/ST/i.test(name)) return 0.048;
+    if (
+      params.board === 'STAR' ||
+      (params.board === 'CHINEXT' && params.barDate >= CHINEXT_20PCT_EFFECTIVE_DATE)
+    ) {
+      return 0.195;
+    }
+    return 0.095;
+  }
+  return /科创|创业|双创|北证/.test(name) ? 0.195 : 0.095;
+}
 
 export interface MergedSingleAccountTradeEvent {
   barIdx: number;
@@ -8042,12 +8069,12 @@ function buildBlendedV10Ult8Sim(
   customStockDataset?: RealStockDataset | null
 ) {
   const k = V10_ULT8_SLEEVES.length;
-  // When useMinuteExec is false, keep sleeve simulation slippage-free so simulateMergedSingleAccount
-  // applies config.slippageRate EXACTLY ONCE on real fills (avoids double-counting slippage).
+  // Keep continuous-weight sleeve simulation slippage-free so real slippage is applied EXACTLY ONCE
+  // at the single-account execution boundary (also keeps PROD_V10_AS_IS & MIN_SIG_FLAT_* sleeves identical).
   const sleeveCfg: BacktestConfig = {
     ...config,
     v10Profile: 'growth',
-    ...(config.useMinuteExec ? {} : { slippageRate: 0 }),
+    slippageRate: 0,
   };
   // Round-14/21/22 architecture: run the 8 sleeves in continuous weight space (strictLotExecMode: 0)
   // and execute ONCE at the real single-account boundary (¥100k compounding, 100-share lots,
@@ -8240,11 +8267,23 @@ function buildBlendedV10Ult8Sim(
   };
 
   const minDs = config.useMinuteExec ? getRealMinuteDataset() : null;
-  const getLimitPct = (id: string): number => {
+  const getLimitPct = (id: string, i: number): number => {
+    const barDate = dates[i] ?? '';
     const stkMeta = primarySim.stockMetaById?.get(id);
-    if (stkMeta) return stkMeta.board === 'MAIN' ? 0.095 : 0.195;
+    if (stkMeta) {
+      return getHistoricalLimitPct({
+        barDate,
+        isStock: true,
+        board: stkMeta.board,
+        name: stkMeta.name,
+      });
+    }
     const etfMeta = primarySim.etfMetaById.get(id);
-    return etfMeta && /科创|创业|双创|北证/.test(etfMeta.name) ? 0.195 : 0.095;
+    return getHistoricalLimitPct({
+      barDate,
+      isStock: false,
+      name: etfMeta?.name,
+    });
   };
   const getMinBarFor = (id: string, i: number): Int16Array | null => {
     if (!minDs) return null;
@@ -8280,7 +8319,7 @@ function buildBlendedV10Ult8Sim(
     const barIdx = barIndices[i];
     const pc = getLastClose(id, barIdx - 1);
     const op = getOpenPx(id, i);
-    const lim = getLimitPct(id);
+    const lim = getLimitPct(id, i);
     if (pc > 0 && op > 0 && op / pc - 1 >= lim) return true;
     const mb = getMinBarFor(id, i);
     if (mb) {
@@ -8294,7 +8333,7 @@ function buildBlendedV10Ult8Sim(
     const barIdx = barIndices[i];
     const pc = getLastClose(id, barIdx - 1);
     const op = getOpenPx(id, i);
-    const lim = getLimitPct(id);
+    const lim = getLimitPct(id, i);
     if (pc > 0 && op > 0 && op / pc - 1 <= -lim) return true;
     const mb = getMinBarFor(id, i);
     if (mb && (mb[MIN_IDX_LOCK_FLAGS] & LOCK_SEALED_DOWN_ALL_DAY)) return true;
@@ -8306,7 +8345,8 @@ function buildBlendedV10Ult8Sim(
   };
 
   const principalRmb = Math.max(10_000, config.initialCapital);
-  const slippageRate = config.useMinuteExec ? 0 : Math.max(0, config.slippageRate ?? 0);
+  const useFlatExec = !config.useMinuteExec || Boolean(config.forceFlatSlippageExec);
+  const slippageRate = useFlatExec ? Math.max(0, config.slippageRate ?? 0) : 0;
 
   // 1) TRUE compounding single-account ledger drives the official equity curve & performance metrics
   const compoundedAcct = simulateMergedSingleAccount({
@@ -8335,11 +8375,11 @@ function buildBlendedV10Ult8Sim(
     isTradable,
     getOpenPx,
     getClosePx,
-    getBuyFillPx: config.useMinuteExec ? getBuyFillPx : undefined,
-    getSellFillPx: config.useMinuteExec ? getSellFillPx : undefined,
+    getBuyFillPx: useFlatExec ? undefined : getBuyFillPx,
+    getSellFillPx: useFlatExec ? undefined : getSellFillPx,
     isBuyBlocked,
     isSellBlocked,
-    isSellDelayed: config.useMinuteExec ? isSellDelayed : undefined,
+    isSellDelayed: useFlatExec ? undefined : isSellDelayed,
   });
 
   // 2) Live fixed-principal ¥100k ledger produces executable 100-share-lot positions, next-day orders, and trade ledger
@@ -8383,11 +8423,11 @@ function buildBlendedV10Ult8Sim(
         isTradable,
         getOpenPx,
         getClosePx,
-        getBuyFillPx: config.useMinuteExec ? getBuyFillPx : undefined,
-        getSellFillPx: config.useMinuteExec ? getSellFillPx : undefined,
+        getBuyFillPx: useFlatExec ? undefined : getBuyFillPx,
+        getSellFillPx: useFlatExec ? undefined : getSellFillPx,
         isBuyBlocked,
         isSellBlocked,
-        isSellDelayed: config.useMinuteExec ? isSellDelayed : undefined,
+        isSellDelayed: useFlatExec ? undefined : isSellDelayed,
         onTrade: (ev) => {
           const etfMeta = primarySim.etfMetaById.get(ev.id);
           const stkMeta = !etfMeta ? primarySim.stockMetaById?.get(ev.id) : undefined;

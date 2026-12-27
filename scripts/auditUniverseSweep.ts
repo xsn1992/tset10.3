@@ -1371,8 +1371,10 @@ async function runSweepMode() {
   // End-to-end verification of the REAL production engine (backtestEngine.ts runBacktest) in Shard 0
   if (shard === 0) {
     const prodVariants: Array<{ id: string; desc: string; cfg: typeof STRATEGY_V10_CONFIG }> = [
-      { id: 'PROD_V10_AS_IS', desc: '生产引擎直调 (Option A: useMinuteExec=true, ETF/无分钟bar补fallback滑点, 债/货ETF锁仓3日)', cfg: { ...STRATEGY_V10_CONFIG, endDate: ds.dates[ds.dates.length - 1] } },
-      { id: 'PROD_V10_DAILY_S5', desc: '生产引擎直调 (Option A: useMinuteExec=false, 全标的+5bps单次计提, 债/货ETF锁仓3日)', cfg: { ...STRATEGY_V10_CONFIG, endDate: ds.dates[ds.dates.length - 1], useMinuteExec: false, slippageRate: 0.0005 } },
+      { id: 'PROD_V10_AS_IS', desc: '生产引擎直调 (useMinuteExec=true, TWAP+ETF/无分钟bar+5bps, 历史涨跌停, 债/货ETF锁3日)', cfg: { ...STRATEGY_V10_CONFIG, endDate: ds.dates[ds.dates.length - 1] } },
+      { id: 'PROD_V10_MIN_SIG_FLAT_S5', desc: '对照拆分 (保留分钟信号/早盘锁板, 强改全标的open±5bps撮合)', cfg: { ...STRATEGY_V10_CONFIG, endDate: ds.dates[ds.dates.length - 1], useMinuteExec: true, forceFlatSlippageExec: true, slippageRate: 0.0005 } },
+      { id: 'PROD_V10_MIN_SIG_FLAT_S10', desc: '对照拆分 (保留分钟信号/早盘锁板, 强改全标的open±10bps压测)', cfg: { ...STRATEGY_V10_CONFIG, endDate: ds.dates[ds.dates.length - 1], useMinuteExec: true, forceFlatSlippageExec: true, slippageRate: 0.001 } },
+      { id: 'PROD_V10_DAILY_S5', desc: '纯日线对照 (useMinuteExec=false, 纯09:30竞价信号+全标的open±5bps)', cfg: { ...STRATEGY_V10_CONFIG, endDate: ds.dates[ds.dates.length - 1], useMinuteExec: false, slippageRate: 0.0005 } },
     ];
     for (const pv of prodVariants) {
       const t0 = Date.now();
