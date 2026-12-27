@@ -2,7 +2,7 @@
   "strategyVersion": "v10",
   "strategyLabel": "v10.0 零前视10万实盘Alpha",
   "initialCapital": 100000,
-  "updatedAt": "2026-12-23 19:27:54",
+  "updatedAt": "2026-12-27 23:00:33",
   "lastSummarySentDate": "2026-12-23",
   "dispatchedKeys": [
     "T|2026-12-23|002887.SZ|REDUCE|09:35:00",
@@ -27395,5 +27395,6 @@
       "dailySummarySent": true,
       "note": "成交 3 笔并已即时推送钉钉（附 10 只实盘持仓）"
     }
-  ]
+  ],
+  "brokerFills": []
 }
